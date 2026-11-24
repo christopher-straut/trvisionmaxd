@@ -1,0 +1,2 @@
+# The trvisionmaxd service user (its group owns the LCD's USB device).
+u trvisionmaxd - "Thermalright LCD daemon" /nonexistent /usr/sbin/nologin

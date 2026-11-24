@@ -1,0 +1,53 @@
+[Unit]
+Description=Thermalright Peerless Assassin 120 Vision Max LCD
+Documentation=man:trvisionmaxd(1) man:trvisionmaxd-theme(5)
+
+[Service]
+Type=exec
+User=trvisionmaxd
+Group=trvisionmaxd
+# THEME comes from the config file; empty means the built-in default.
+Environment=THEME=
+EnvironmentFile=-/etc/trvisionmaxd/trvisionmaxd.conf
+ExecStart=/usr/bin/trvisionmaxd --theme ${THEME}
+# The daemon waits for the panel by itself (unplugged, still booting);
+# exits 1-3 are a bad command line or an unusable default theme (a bad
+# configured theme falls back to the default), which a restart won't fix.
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=1 2 3
+Nice=5
+
+# Sandboxing. The daemon reads /proc, /sys and its themes, writes
+# nothing, and needs only the USB device (and NVIDIA's device nodes for
+# GPU stats), so /dev stays visible. It must see the host's network
+# devices and /proc/stat for its stats, so no PrivateNetwork= or
+# ProcSubset=pid. (Don't add ProtectClock=: it turns on a device
+# allow-list that would block the USB device.)
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+ProtectProc=invisible
+PrivateIPC=yes
+RemoveIPC=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

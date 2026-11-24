@@ -1,0 +1,24 @@
+# fireflies - a forest at dusk (nature).
+# This theme comes with trvisionmaxd. To make your own version, copy the
+# whole folder and edit the copy's theme.txt:
+#   sudo cp -r /usr/share/trvisionmaxd/themes/fireflies /etc/trvisionmaxd/themes/my-fireflies
+#   sudoedit /etc/trvisionmaxd/themes/my-fireflies/theme.txt
+# Then run "sudo trvisionmaxd --pick" and choose my-fireflies. After later
+# edits, run "sudo systemctl restart trvisionmaxd" to see the change.
+# "man trvisionmaxd-theme" explains every setting in this file.
+
+background = video clip.mp4
+# Slow drift: 20 fps looks the same and costs a third less CPU.
+fps = 20
+font = DejaVu Sans
+
+[widgets]
+clock   = type=text x=0 y=8 w=100 h=12 field=time format="%-I:%M %p" ampm=small size=96 font="DejaVu Sans:bold" fg=#fff4d6 shadow=#0a0d24
+date    = type=text x=0 y=20 w=100 h=4 field=time format="%A, %B %-d" size=22 fg=#f2c6a0 shadow=#0a0d24
+
+up_l    = type=text x=8 y=82 w=40 h=4 text="Uptime" align=left size=20 fg=#b8c08a
+up_v    = type=text x=48 y=82 w=44 h=4 field=uptime align=right size=20 fg=#f4ffcc
+mem_l   = type=text x=8 y=87 w=40 h=4 text="Free memory" align=left size=20 fg=#b8c08a
+mem_v   = type=text x=48 y=87 w=44 h=4 field=mem.free_gib format="%.1f GiB" align=right size=20 fg=#f4ffcc warn=4 crit=1.5
+cpu_l   = type=text x=8 y=92 w=40 h=4 text="CPU" align=left size=20 fg=#b8c08a
+cpu_v   = type=text x=48 y=92 w=44 h=4 field=cpu.percent format=%.0f%% align=right size=20 fg=#f4ffcc warn=75 crit=90

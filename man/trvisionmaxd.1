@@ -1,0 +1,244 @@
+.TH TRVISIONMAXD 1 "November 2026" "trvisionmaxd 1.0.0" "User Commands"
+.SH NAME
+trvisionmaxd \- drive the screen of a Thermalright Peerless Assassin 120 Vision Max cooler
+.SH SYNOPSIS
+.B trvisionmaxd
+.RB [ \-\-theme
+.IR theme ]
+.br
+.B trvisionmaxd
+.RB [ \-\-theme
+.IR theme ]
+.B \-\-preview
+.I file.jpg
+.br
+.B trvisionmaxd \-\-list\-themes
+.br
+.B trvisionmaxd \-\-fields
+.br
+.B sudo trvisionmaxd \-\-pick
+.SH DESCRIPTION
+.B trvisionmaxd
+drives the screen on the Thermalright Peerless Assassin 120 Vision Max
+cooler (USB ID 87ad:70db).
+The screen shows a theme, which can include a clock and readings such as
+CPU, memory, and GPU load, temperatures, and disk and network speeds.
+Each theme picks which of these to show on top of a colored background,
+a picture, or a looping video.
+The screen falls back to its built-in logo when no picture arrives for a
+couple of seconds, so the program sends a new picture at least twice a
+second.
+.PP
+The Debian package runs the program as a service from boot.
+If the cooler is unplugged, the program waits for the cooler.
+If the chosen theme is missing or has a mistake, the program logs why and
+shows the default theme,
+.BR ridges .
+.SH OPTIONS
+.TP
+.BI \-\-theme " theme"
+Show this theme: a theme name, or the path to a theme's folder.
+The default is
+.BR ridges .
+.TP
+.BI \-\-preview " file.jpg"
+Draw the theme once with live readings, save the picture as a JPEG file,
+and exit.
+If the theme's video can't be played, the program writes no picture and
+exits with status 3.
+.TP
+.B \-\-list\-themes
+Print the name and folder of every theme, and exit.
+.TP
+.B \-\-pick
+Choose the service's theme from a menu that shows each theme on the
+cooler as you move through the list.
+Enter writes the choice to the
+.B THEME=
+line in
+.I /etc/trvisionmaxd/trvisionmaxd.conf
+and restarts the service.
+Esc, q, or Ctrl\-C leave everything as it was.
+This option needs root.
+.TP
+.B \-\-fields
+Print every reading a theme can show, with its current value, including
+each drive and GPU found, and exit.
+.TP
+.BR \-v ", " \-\-version
+Print the version and exit.
+.TP
+.BR \-h ", " \-\-help
+Print a summary of the options and exit.
+.SH THE SERVICE
+The package installs and starts
+.BR trvisionmaxd.service .
+The service runs as the
+.B trvisionmaxd
+system user, which exists only to run the service and whose only
+special access is to the cooler's screen.
+The service reads its theme from the
+.B THEME=
+line in
+.IR /etc/trvisionmaxd/trvisionmaxd.conf .
+.PP
+To change the theme, run
+.BR "sudo trvisionmaxd \-\-pick" ,
+or edit the settings file and run
+.BR "sudo systemctl restart trvisionmaxd" .
+.PP
+To stop the service for good, run
+.BR "sudo systemctl disable \-\-now trvisionmaxd" .
+The screen then shows its built-in logo.
+.SS Making your own theme
+Copy a packaged theme's whole folder and edit the copy:
+.PP
+.RS 4
+.nf
+sudo cp \-r /usr/share/trvisionmaxd/themes/ridges \e
+        /etc/trvisionmaxd/themes/mine
+sudoedit /etc/trvisionmaxd/themes/mine/theme.txt
+.fi
+.RE
+.PP
+Then run
+.B sudo trvisionmaxd \-\-pick
+and choose your theme, and the cooler shows your theme.
+After each later edit, run
+.BR "sudo systemctl restart trvisionmaxd" .
+If the cooler shows the default theme instead, the theme has a mistake.
+.B systemctl status trvisionmaxd
+shows where the mistake is.
+Keep your themes in
+.IR /etc/trvisionmaxd/themes .
+Package upgrades never change that folder, so your themes stay safe.
+Don't edit the packaged themes in
+.IR /usr/share/trvisionmaxd/themes ,
+because each upgrade replaces them.
+.BR trvisionmaxd\-theme (5)
+describes the theme format.
+.SS Running the program yourself
+Only one program can drive the screen at a time, so stop the service
+first:
+.PP
+.RS 4
+.nf
+sudo systemctl stop trvisionmaxd
+trvisionmaxd \-\-theme ~/my\-theme      # Ctrl\-C to stop
+sudo systemctl start trvisionmaxd
+.fi
+.RE
+.PP
+The person at the computer's own desktop can use the screen without root.
+From an SSH session, run the program as root or join the
+.B trvisionmaxd
+group.
+.SH THEMES
+The program looks for a theme name in these folders, in order:
+.TP
+.I /etc/trvisionmaxd/themes/
+Your own themes.
+.TP
+.I /usr/share/trvisionmaxd/themes/
+The packaged themes.
+.PP
+The packaged themes with still backgrounds are
+.B ridges
+(the default),
+.BR synthwave ,
+and
+.BR system .
+The animated ones are
+.BR nebula ,
+.BR plasma ,
+.BR warp ,
+.BR aurora ,
+.BR lava ,
+and
+.BR fireflies .
+A theme with a still background uses under half a percent of one CPU
+core.
+A theme with an animated background and no widgets also uses under half
+a percent.
+A theme with an animated background and overlaid widgets, like every
+packaged animated theme, uses 4 to 8 percent.
+An animated theme shows a loading bar while its video decodes at
+startup.
+.SH FILES
+.TP
+.I /etc/trvisionmaxd/trvisionmaxd.conf
+The service's settings.
+.TP
+.I /usr/lib/systemd/system/trvisionmaxd.service
+The service.
+.TP
+.I /usr/lib/sysusers.d/trvisionmaxd.conf
+Creates the
+.B trvisionmaxd
+user and group.
+Removing the package leaves them in place.
+.TP
+.I /usr/lib/udev/rules.d/60\-trvisionmaxd.rules
+Gives the
+.B trvisionmaxd
+group and the desktop user access to the screen.
+.SH EXIT STATUS
+.TP
+.B 0
+The program finished normally, or SIGINT or SIGTERM stopped the program.
+.TP
+.B 1
+The command line has a mistake.
+.TP
+.B 2
+The theme wasn't found.
+.TP
+.B 3
+The theme has a mistake.
+.TP
+.B 4
+Something failed inside the program, such as running out of memory.
+.PP
+The service exits with 2 or 3 only if the default theme fails too.
+When the cooler is missing, the program waits for the cooler.
+.SH TROUBLESHOOTING
+.B systemctl status trvisionmaxd
+shows whether the service is running, and the service's latest log lines.
+.B journalctl \-u trvisionmaxd
+shows the whole log.
+.TP
+.B "device not found"
+The computer doesn't see the cooler.
+Check that the cooler's cable is plugged into a USB 2.0 header on the
+motherboard,
+and that
+.B lsusb \-d 87ad:70db
+lists the cooler.
+.TP
+.B "permission denied"
+The udev rule hasn't applied yet.
+Replug the cooler, or run
+.BR "sudo udevadm trigger \-\-action=add \-\-subsystem\-match=usb" .
+.TP
+.B "device busy"
+Another program, usually the service, has the screen.
+Stop the service before running the program yourself.
+.TP
+.B "showing the default theme ... instead"
+The chosen theme couldn't be used.
+The line before this message explains why.
+.TP
+GPU readings are blank
+GPU readings need an NVIDIA GPU with NVIDIA's driver, or an AMD GPU.
+The program doesn't support Intel graphics.
+.SH SEE ALSO
+.BR trvisionmaxd\-theme (5),
+.BR systemctl (1),
+.BR journalctl (1)
+.PP
+Longer guides are in
+.IR /usr/share/doc/trvisionmaxd/ .
+.SH NOTES
+.B trvisionmaxd
+is an independent project, not affiliated with, endorsed by, or supported
+by Thermalright.

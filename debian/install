@@ -1,0 +1,12 @@
+trvisionmaxd usr/bin
+debian/trvisionmaxd.conf etc/trvisionmaxd
+themes/system usr/share/trvisionmaxd/themes
+themes/nebula usr/share/trvisionmaxd/themes
+themes/plasma usr/share/trvisionmaxd/themes
+themes/warp usr/share/trvisionmaxd/themes
+themes/aurora usr/share/trvisionmaxd/themes
+themes/lava usr/share/trvisionmaxd/themes
+themes/fireflies usr/share/trvisionmaxd/themes
+themes/synthwave usr/share/trvisionmaxd/themes
+themes/ridges usr/share/trvisionmaxd/themes
+debian/io.github.christopher_straut.trvisionmaxd.metainfo.xml usr/share/metainfo

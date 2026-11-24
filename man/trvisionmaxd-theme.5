@@ -1,0 +1,311 @@
+.TH TRVISIONMAXD\-THEME 5 "November 2026" "trvisionmaxd 1.0.0" "File Formats"
+.SH NAME
+trvisionmaxd\-theme \- the theme format for the trvisionmaxd cooler screen
+.SH SYNOPSIS
+.IR themedir /theme.txt
+.SH DESCRIPTION
+A theme is a folder holding a
+.I theme.txt
+file and any picture, video, or font the theme uses.
+The file sets a background and lists widgets drawn on top of the
+background.
+You place widgets in percent of the 480\(mu854 screen.
+.PP
+Start from a copy of a packaged theme, choose the copy with
+.BR "sudo trvisionmaxd \-\-pick" ,
+and run
+.B sudo systemctl restart trvisionmaxd
+after each change.
+If the cooler shows the default theme instead,
+.B systemctl status trvisionmaxd
+shows the mistake.
+.BR trvisionmaxd (1)
+explains where themes live.
+.SH EXAMPLE
+.RS 4
+.nf
+# hello \- a bar, a clock, and a graph.
+
+background = gradient #101a26 #0a0f14
+
+[widgets]
+panel = type=rect fill=#000000 opacity=40 x=3 y=4 w=94 h=12
+cpu   = type=bar field=cpu.percent x=6 y=7 w=88 h=6 warn=75 crit=90
+clock = type=text field=time format="%\-I:%M %p" x=10 y=44 w=80 h=12
+graph = type=graph field=cpu.percent max=100 x=6 y=80 w=88 h=14
+.fi
+.RE
+.SH FILE LAYOUT
+Theme-wide settings come first:
+.BR background ,
+and optionally
+.BR font ,
+.B clip
+and
+.BR fps .
+Then a
+.B [widgets]
+line, then one widget per line:
+.IB name " = " key = "value ..."
+Each name must be unique.
+Later widgets draw over earlier ones.
+.PP
+A line starting with
+.B #
+is a comment.
+The first line should name the theme's folder and describe the theme,
+such as
+.BR "# mine \- my own theme" .
+The theme picker shows the description.
+If you copied a packaged theme, change this line to your folder's name.
+Quote values that contain spaces, as in
+.BR format="%a,\ %b\ %\-d" .
+Colors are
+.BR #RRGGBB .
+.SH BACKGROUND
+.TP
+.BI "background = color " #RRGGBB
+A solid color.
+.TP
+.BI "background = gradient " "top bottom" " \fR[\fPhorizontal\fR]\fP"
+A two-color gradient, top to bottom, or left to right with
+.BR horizontal .
+.TP
+.B background = image background.jpg
+A picture named
+.I background.jpg
+in the theme folder, scaled to fill the screen.
+.TP
+.BI "background = video " file
+A looping video in any format ffmpeg reads, relative to the theme folder.
+The program decodes the video into memory at startup, using at most
+1 GiB, or less on a computer with less memory.
+.TP
+.BI "clip = " "start " \- " end"
+Play only part of the video, such as
+.BR "clip = 0 \- 2:00" .
+Up to eight
+.B clip
+lines play in order.
+.TP
+.BI "fps = " n
+Show at most
+.I n
+frames per second.
+The video still plays at normal speed.
+.SH FONTS
+.BI "font = " name
+sets the font for all text, and a widget's
+.B font=
+overrides the theme's font.
+Name an installed font, with an optional style
+.RB ( "DejaVu Sans:bold" ).
+.B fc\-list : family
+lists the installed fonts.
+You can also name a
+.B .ttf
+or
+.B .otf
+file in the theme folder.
+The default is DejaVu Sans Mono.
+.SH PLACEMENT
+Every widget needs
+.B x
+and
+.B y
+(its top-left corner) and
+.B w
+and
+.B h
+(its size), all in percent of the screen.
+The widget must fit on the screen.
+Decimals work:
+.B h=0.1
+is a one-pixel line.
+.SH WIDGETS
+Every widget needs
+.BR type= :
+.BR text ,
+.BR bar ,
+.B rect
+or
+.BR graph .
+.SS text
+.TP 16
+.BR field= " or " text=
+A data field, or fixed text.
+.TP
+.B format=
+For numbers, a printf format with one number, such as
+.BR "CPU %.0f%%" .
+For
+.BR time ,
+an
+.BR strftime (3)
+format.
+.TP
+.B unit=
+For speeds:
+.B auto
+picks B/s to GB/s.
+The fixed units are
+.BR kb ", " mb ", " gb ", " kib ", " mib ", " gib ", " mbit ", " gbit .
+.TP
+.BR fg= ", " bg=
+Text color, and a fill behind the text.
+.TP
+.B size=
+Font size in pixels.
+Without it, the program picks the largest of 16, 32, 48, or 64 pixels that
+fits in the box.
+.TP
+.B font=
+This widget's font.
+.TP
+.B shadow=
+A shadow color, for busy backgrounds.
+.TP
+.B align=
+.BR left ,
+.B center
+(the default), or
+.BR right .
+.TP
+.B ampm=small
+Draws the AM or PM smaller than the time.
+The format needs
+.BR %p ,
+such as
+.BR "format=\(dq%\-I:%M %p\(dq" .
+.TP
+.BR warn= ", " crit=
+Warning levels (see below).
+.TP
+.B fallback=
+.B hide
+(the default) leaves the widget out when the widget's value is missing.
+.B n/a
+shows "n/a" instead.
+.SS bar
+.TP 16
+.B field=
+The value.
+.TP
+.BR min= ", " max=
+The empty and full values, 0 and 100 by default.
+.TP
+.BR fill= ", " track=
+The filled and empty colors.
+.TP
+.B overlay=yes
+Write the value on the bar, styled with
+.BR format= ,
+.BR size= ,
+.BR font= ,
+.B fg_bar=
+(over the fill) and
+.B fg_bar_track=
+(over the track).
+.TP
+.BR warn= ", " crit= ", " fallback=
+As for text.
+.SS rect
+.TP 16
+.B fill=
+The color.
+.TP
+.B opacity=
+0 to 100.
+A translucent panel keeps text readable over a background.
+.SS graph
+A line of the value's recent history, with a new point every half
+second.
+.TP 16
+.B field=
+The value.
+.TP
+.B window=
+Seconds of history, 60 by default.
+.TP
+.BR min= ", " max=
+The range.
+Without
+.BR max ,
+the graph scales to fit.
+.TP
+.BR fg= ", " line=
+Line color and thickness.
+.TP
+.BR fill= ", " opacity=
+Shading under the line.
+.TP
+.B track=
+A background color.
+.TP
+.BR warn= ", " crit=
+Color the line where the value ran high.
+.SH WARNING LEVELS
+Past
+.B warn
+a value turns amber, and past
+.B crit
+the value turns red.
+Set the colors with
+.B warn_color=
+and
+.BR crit_color= .
+For values that are bad when low, such as free memory, put
+.B warn
+above
+.BR crit .
+.SH DATA FIELDS
+.TP 24
+.BR time ", " uptime
+The clock, and the time since boot.
+.TP
+.B cpu.percent
+CPU use, 0 to 100.
+.TP
+.BR cpu.load1 ", " cpu.load5 ", " cpu.load15
+Load averages.
+.TP
+.BR cpu.temp_package_c ", " cpu.temp_max_c
+CPU temperature, and its hottest sensor, in \(deC.
+.TP
+.B mem.percent
+Memory in use, 0 to 100.
+.TP
+.BR mem.free_gib ", " mem.total_gib
+Available and total memory, in GiB.
+.TP
+.BR disk.read_bps ", " disk.write_bps
+Disk speeds, in bytes per second.
+.TP
+.B disk.temp_c
+The hottest drive, in \(deC.
+.TP
+.BI disk. name .temp_c
+One drive, named as in
+.BR lsblk (8).
+.TP
+.BR net.rx_bps ", " net.tx_bps
+Network speeds, in bytes per second.
+.TP
+.BR gpu.percent ", " gpu.temp_c ", " gpu.vram_gib
+The main GPU's load, temperature, and memory use (NVIDIA or AMD).
+.TP
+.BI gpu. N .percent\fR,\fP " ..."
+The same for GPU number
+.IR N ,
+counting from 0.
+.PP
+.B trvisionmaxd \-\-fields
+lists every field with its current value.
+A field the computer doesn't have follows the widget's
+.B fallback=
+setting.
+.SH SEE ALSO
+.BR trvisionmaxd (1)
+.PP
+.I /usr/share/doc/trvisionmaxd/theme\-format.md.gz
+explains everything in more detail.

@@ -1,0 +1,59 @@
+#!/bin/sh
+set -e
+
+# debhelper: creates the trvisionmaxd user (sysusers), then enables and
+# (re)starts trvisionmaxd.service.
+#DEBHELPER#
+
+cooler_present() {
+    for d in /sys/bus/usb/devices/*; do
+        [ "$(cat "$d/idVendor" 2>/dev/null)" = 87ad ] &&
+            [ "$(cat "$d/idProduct" 2>/dev/null)" = 70db ] && return 0
+    done
+    return 1
+}
+
+if [ "$1" = configure ]; then
+    # Apply the udev rule to a cooler that is already plugged in; otherwise
+    # the rule would only take effect after a replug or reboot. The service is
+    # already waiting for the device and connects within a few seconds.
+    if [ -d /run/udev ] && command -v udevadm >/dev/null 2>&1; then
+        udevadm control --reload-rules || true
+        udevadm trigger --action=add --subsystem-match=usb \
+            --attr-match=idVendor=87ad --attr-match=idProduct=70db || true
+    fi
+
+    # The getting-started guide, on first install only (not on upgrades).
+    if [ -z "$2" ]; then
+        if cooler_present; then
+            status='The cooler'"'"'s screen should now show the "ridges" theme.'
+        else
+            status='The computer doesn'"'"'t see the cooler on USB yet. The cooler'"'"'s
+  USB cable plugs into a USB 2.0 header on the motherboard. As soon as
+  the computer sees the cooler, the screen turns on by itself.'
+        fi
+        cat <<MSG
+
+  trvisionmaxd is installed. The service is running now and will start
+  every time the computer starts.
+  $status
+
+  To choose a theme, run the command below. The cooler shows each theme
+  as you move through the list.
+    sudo trvisionmaxd --pick
+
+  To make your own theme, copy a packaged theme and edit the copy:
+    sudo cp -r /usr/share/trvisionmaxd/themes/ridges /etc/trvisionmaxd/themes/mine
+    sudoedit /etc/trvisionmaxd/themes/mine/theme.txt
+  Then run "sudo trvisionmaxd --pick" and choose your theme. After later
+  edits, run "sudo systemctl restart trvisionmaxd" to see the change.
+
+  If something goes wrong, "systemctl status trvisionmaxd" shows what
+  the service last reported. For more help, read "man trvisionmaxd" and
+  "man trvisionmaxd-theme".
+
+MSG
+    fi
+fi
+
+exit 0

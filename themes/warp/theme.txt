@@ -1,0 +1,30 @@
+# warp - down a neon tunnel at speed (sci-fi HUD).
+# This theme comes with trvisionmaxd. To make your own version, copy the
+# whole folder and edit the copy's theme.txt:
+#   sudo cp -r /usr/share/trvisionmaxd/themes/warp /etc/trvisionmaxd/themes/my-warp
+#   sudoedit /etc/trvisionmaxd/themes/my-warp/theme.txt
+# Then run "sudo trvisionmaxd --pick" and choose my-warp. After later
+# edits, run "sudo systemctl restart trvisionmaxd" to see the change.
+# "man trvisionmaxd-theme" explains every setting in this file.
+
+background = video clip.mp4
+font = DejaVu Sans Mono
+
+[widgets]
+top     = type=rect x=0 y=0 w=100 h=7 fill=#000814 opacity=70
+title   = type=text x=3 y=1 w=50 h=5 text="WARP // SYS" align=left size=26 font="DejaVu Sans Mono:bold" fg=#7df9ff
+clock   = type=text x=50 y=1 w=47 h=5 field=time format="%-I:%M:%S %p" align=right size=26 fg=#e0fbff
+
+hud     = type=rect x=0 y=72 w=100 h=28 fill=#000814 opacity=70
+cpu_l   = type=text x=3 y=74 w=14 h=3 text="CPU" align=left size=18 fg=#7df9ff
+cpu_b   = type=bar x=17 y=74 w=60 h=3 field=cpu.percent fill=#7df9ff track=#06262e warn=75 crit=90
+cpu_v   = type=text x=78 y=74 w=19 h=3 field=cpu.percent format=%.0f%% align=right size=18 fg=#e0fbff warn=75 crit=90
+gpu_l   = type=text x=3 y=78 w=14 h=3 text="GPU" align=left size=18 fg=#d48cff
+gpu_b   = type=bar x=17 y=78 w=60 h=3 field=gpu.percent fill=#d48cff track=#22103a warn=85 crit=95 fallback=n/a
+gpu_v   = type=text x=78 y=78 w=19 h=3 field=gpu.percent format=%.0f%% align=right size=18 fg=#e0fbff fallback=n/a
+mem_l   = type=text x=3 y=82 w=14 h=3 text="MEM" align=left size=18 fg=#ff6fb5
+mem_b   = type=bar x=17 y=82 w=60 h=3 field=mem.percent fill=#ff6fb5 track=#3a1028 warn=80 crit=92
+mem_v   = type=text x=78 y=82 w=19 h=3 field=mem.percent format=%.0f%% align=right size=18 fg=#e0fbff
+net_l   = type=text x=3 y=87 w=40 h=3 text="NET RX" align=left size=16 fg=#7df9ff
+net_v   = type=text x=50 y=87 w=47 h=3 field=net.rx_bps format=%.1f unit=auto align=right size=16 fg=#e0fbff
+net_g   = type=graph x=3 y=90 w=94 h=8 field=net.rx_bps fg=#7df9ff fill=#7df9ff opacity=25

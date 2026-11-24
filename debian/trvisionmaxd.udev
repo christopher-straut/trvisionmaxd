@@ -1,0 +1,7 @@
+# Thermalright Peerless Assassin 120 Vision Max LCD (USB 87ad:70db).
+#
+# The trvisionmaxd service runs as the trvisionmaxd user, which gets the
+# device through its group. TAG+="uaccess" also gives whoever is logged in
+# at the local desktop access, so they can run trvisionmaxd by hand (stop
+# the service first; only one program can drive the panel at a time).
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="87ad", ATTR{idProduct}=="70db", GROUP="trvisionmaxd", MODE="0660", TAG+="uaccess"

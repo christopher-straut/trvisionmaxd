@@ -1,0 +1,15 @@
+#!/usr/bin/make -f
+export DH_VERBOSE = 1
+# Full hardening (PIE, relro/now, stack protector, fortify). debhelper's
+# dh_auto_build / dh_auto_test / dh_auto_clean run `make`, `make test`,
+# and `make clean` with dpkg-buildflags exported, which the Makefile keeps.
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+
+%:
+	dh $@
+
+# The service user (debian/trvisionmaxd.sysusers) must exist before the
+# service starts; dh_installsysusers is only in dh's default sequence from
+# compat 14, so run it here, ahead of dh_installsystemd's start snippet.
+execute_before_dh_installsystemd:
+	dh_installsysusers

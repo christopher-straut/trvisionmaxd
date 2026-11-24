@@ -1,0 +1,54 @@
+# system - a plain, no-frills dashboard.
+#
+# A compact dashboard with the clock, CPU, memory and GPU bars,
+# temperatures, and disk and network speeds. Readings that depend on the
+# hardware, such as temperatures and the GPU, show "n/a" on a computer
+# that doesn't have them, so the theme works on any computer. Values turn
+# amber and then red when they pass their warn= and crit= levels.
+#
+# This theme comes with trvisionmaxd. To make your own version, copy the
+# whole folder and edit the copy's theme.txt:
+#   sudo cp -r /usr/share/trvisionmaxd/themes/system /etc/trvisionmaxd/themes/my-system
+#   sudoedit /etc/trvisionmaxd/themes/my-system/theme.txt
+# Then run "sudo trvisionmaxd --pick" and choose my-system. After later
+# edits, run "sudo systemctl restart trvisionmaxd" to see the change.
+# "man trvisionmaxd-theme" explains every setting in this file.
+
+background = gradient #0d1117 #161b22
+
+[widgets]
+# --- Clock ---
+clock    = type=text x=5 y=3 w=90 h=9 field=time format="%-I:%M %p" align=center fg=#e6e9f2
+date     = type=text x=5 y=12 w=90 h=4 field=time format="%a, %b %-d, %Y" align=center fg=#8b93a1
+
+# --- Load bars ---
+cpu_lbl  = type=text x=4 y=21 w=16 h=6 text="CPU" align=left fg=#8b93a1
+cpu_bar  = type=bar x=21 y=21 w=75 h=6 field=cpu.percent overlay=yes format=%.0f%% fill=#4cd787 track=#1b2233 fg_bar=#0d1117 fg_bar_track=#e6e9f2 warn=75 crit=90
+mem_lbl  = type=text x=4 y=29 w=16 h=6 text="MEM" align=left fg=#8b93a1
+mem_bar  = type=bar x=21 y=29 w=75 h=6 field=mem.percent overlay=yes format=%.0f%% fill=#58a6ff track=#1b2233 fg_bar=#0d1117 fg_bar_track=#e6e9f2 warn=80 crit=92
+gpu_lbl  = type=text x=4 y=37 w=16 h=6 text="GPU" align=left fg=#8b93a1 fallback=hide
+gpu_bar  = type=bar x=21 y=37 w=75 h=6 field=gpu.percent overlay=yes format=%.0f%% fill=#d2a8ff track=#1b2233 fg_bar=#0d1117 fg_bar_track=#e6e9f2 fallback=n/a
+
+# --- Temperatures ---
+cput_lbl = type=text x=4 y=48 w=44 h=4 text="CPU temp" align=left fg=#8b93a1
+cput     = type=text x=50 y=48 w=46 h=4 field=cpu.temp_package_c format="%.0f°C" align=right fg=#e6e9f2 fallback=n/a warn=75 crit=90
+gput_lbl = type=text x=4 y=53 w=44 h=4 text="GPU temp" align=left fg=#8b93a1
+gput     = type=text x=50 y=53 w=46 h=4 field=gpu.temp_c format="%.0f°C" align=right fg=#e6e9f2 fallback=n/a warn=80 crit=90
+dskt_lbl = type=text x=4 y=58 w=44 h=4 text="Disk temp" align=left fg=#8b93a1
+dskt     = type=text x=50 y=58 w=46 h=4 field=disk.temp_c format="%.0f°C" align=right fg=#e6e9f2 fallback=n/a warn=60 crit=70
+
+# --- Throughput ---
+dr_lbl   = type=text x=4 y=66 w=44 h=4 text="Disk read" align=left fg=#8b93a1
+dr       = type=text x=50 y=66 w=46 h=4 field=disk.read_bps format=%.1f unit=auto align=right fg=#e6e9f2 fallback=n/a
+dw_lbl   = type=text x=4 y=71 w=44 h=4 text="Disk write" align=left fg=#8b93a1
+dw       = type=text x=50 y=71 w=46 h=4 field=disk.write_bps format=%.1f unit=auto align=right fg=#e6e9f2 fallback=n/a
+rx_lbl   = type=text x=4 y=76 w=44 h=4 text="Net down" align=left fg=#8b93a1
+rx       = type=text x=50 y=76 w=46 h=4 field=net.rx_bps format=%.1f unit=mbit align=right fg=#e6e9f2 fallback=n/a
+tx_lbl   = type=text x=4 y=81 w=44 h=4 text="Net up" align=left fg=#8b93a1
+tx       = type=text x=50 y=81 w=46 h=4 field=net.tx_bps format=%.1f unit=mbit align=right fg=#e6e9f2 fallback=n/a
+
+# --- Footer ---
+up_lbl   = type=text x=4 y=90 w=44 h=4 text="Uptime" align=left fg=#8b93a1
+up       = type=text x=50 y=90 w=46 h=4 field=uptime align=right fg=#4cd787
+load_lbl = type=text x=4 y=95 w=50 h=4 text="Load average" align=left fg=#8b93a1
+load     = type=text x=56 y=95 w=40 h=4 field=cpu.load1 format=%.2f align=right fg=#e6e9f2

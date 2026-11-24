@@ -1,0 +1,24 @@
+# synthwave - a striped sun setting over a neon grid (retro sci-fi).
+# This theme comes with trvisionmaxd. To make your own version, copy the
+# whole folder and edit the copy's theme.txt:
+#   sudo cp -r /usr/share/trvisionmaxd/themes/synthwave /etc/trvisionmaxd/themes/my-synthwave
+#   sudoedit /etc/trvisionmaxd/themes/my-synthwave/theme.txt
+# Then run "sudo trvisionmaxd --pick" and choose my-synthwave. After later
+# edits, run "sudo systemctl restart trvisionmaxd" to see the change.
+# "man trvisionmaxd-theme" explains every setting in this file.
+
+background = image background.jpg
+font = DejaVu Sans:bold
+
+[widgets]
+clock   = type=text x=0 y=5 w=100 h=13 field=time format="%-I:%M %p" ampm=small size=96 fg=#ffd1f2 shadow=#ff2e88
+date    = type=text x=0 y=19.5 w=100 h=4 field=time format="%a, %b %-d, %Y" size=22 font="DejaVu Sans Mono" fg=#7df9ff
+
+panel   = type=rect x=6 y=66 w=88 h=30 fill=#12002a opacity=72
+cpu_l   = type=text x=10 y=68 w=20 h=4 text="CPU" align=left size=22 font="DejaVu Sans Mono:bold" fg=#ff6ec7
+cpu_b   = type=bar x=30 y=68 w=60 h=4 field=cpu.percent fill=#ff6ec7 track=#2e0a44 overlay=yes format=%.0f%% fg_bar=#12002a fg_bar_track=#ffd1f2 size=20 warn=75 crit=90
+gpu_l   = type=text x=10 y=74 w=20 h=4 text="GPU" align=left size=22 font="DejaVu Sans Mono:bold" fg=#7df9ff
+gpu_b   = type=bar x=30 y=74 w=60 h=4 field=gpu.percent fill=#7df9ff track=#0a2a44 overlay=yes format=%.0f%% fg_bar=#12002a fg_bar_track=#d1fbff size=20 fallback=n/a
+mem_l   = type=text x=10 y=80 w=20 h=4 text="MEM" align=left size=22 font="DejaVu Sans Mono:bold" fg=#ffd166
+mem_b   = type=bar x=30 y=80 w=60 h=4 field=mem.percent fill=#ffd166 track=#3a2a0a overlay=yes format=%.0f%% fg_bar=#12002a fg_bar_track=#fff1c9 size=20 warn=80 crit=92
+net_g   = type=graph x=10 y=86 w=80 h=8 field=net.rx_bps fg=#7df9ff fill=#ff2e88 opacity=30

@@ -1,0 +1,29 @@
+# nebula - drifting violet gas clouds and stars (sci-fi).
+# This theme comes with trvisionmaxd. To make your own version, copy the
+# whole folder and edit the copy's theme.txt:
+#   sudo cp -r /usr/share/trvisionmaxd/themes/nebula /etc/trvisionmaxd/themes/my-nebula
+#   sudoedit /etc/trvisionmaxd/themes/my-nebula/theme.txt
+# Then run "sudo trvisionmaxd --pick" and choose my-nebula. After later
+# edits, run "sudo systemctl restart trvisionmaxd" to see the change.
+# "man trvisionmaxd-theme" explains every setting in this file.
+
+background = video clip.mp4
+# Slow drift: 20 fps looks the same and costs a third less CPU.
+fps = 20
+font = DejaVu Sans
+
+[widgets]
+clock   = type=text x=0 y=4 w=100 h=13 field=time format="%-I:%M %p" ampm=small size=104 font="DejaVu Sans:bold" fg=#eef3ff shadow=#05020f
+date    = type=text x=0 y=17 w=100 h=4 field=time format="%A, %B %-d" size=24 fg=#b9c4ff shadow=#05020f
+
+panel   = type=rect x=4 y=60 w=92 h=37 fill=#06031a opacity=62
+cpu_l   = type=text x=8 y=62 w=40 h=4 text="CPU" align=left size=22 fg=#8f9bd6
+cpu_v   = type=text x=50 y=62 w=42 h=4 field=cpu.percent format=%.0f%% align=right size=22 fg=#e6ecff warn=70 crit=90
+cpu_g   = type=graph x=8 y=66 w=84 h=9 field=cpu.percent min=0 max=100 fg=#6fe3ff fill=#6fe3ff opacity=22 warn=70 crit=90
+gpu_l   = type=text x=8 y=77 w=40 h=4 text="GPU" align=left size=22 fg=#8f9bd6 fallback=hide
+gpu_v   = type=text x=50 y=77 w=42 h=4 field=gpu.percent format=%.0f%% align=right size=22 fg=#e6ecff fallback=hide
+gpu_g   = type=graph x=8 y=81 w=84 h=7 field=gpu.percent min=0 max=100 fg=#c48bff fill=#c48bff opacity=22
+temp_l  = type=text x=8 y=90 w=22 h=4 text="CPU temp" align=left size=20 fg=#8f9bd6
+temp_v  = type=text x=30 y=90 w=18 h=4 field=cpu.temp_package_c format="%.0f°C" align=left size=20 fg=#e6ecff warn=75 crit=90 fallback=n/a
+mem_l   = type=text x=52 y=90 w=20 h=4 text="MEM" align=left size=20 fg=#8f9bd6
+mem_v   = type=text x=66 y=90 w=26 h=4 field=mem.percent format=%.0f%% align=right size=20 fg=#e6ecff warn=80 crit=92

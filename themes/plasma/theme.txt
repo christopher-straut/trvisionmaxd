@@ -1,0 +1,22 @@
+# plasma - a slow, liquid, color-cycling field (trippy).
+# This theme comes with trvisionmaxd. To make your own version, copy the
+# whole folder and edit the copy's theme.txt:
+#   sudo cp -r /usr/share/trvisionmaxd/themes/plasma /etc/trvisionmaxd/themes/my-plasma
+#   sudoedit /etc/trvisionmaxd/themes/my-plasma/theme.txt
+# Then run "sudo trvisionmaxd --pick" and choose my-plasma. After later
+# edits, run "sudo systemctl restart trvisionmaxd" to see the change.
+# "man trvisionmaxd-theme" explains every setting in this file.
+
+background = video clip.mp4
+fps = 24
+font = DejaVu Sans:bold
+
+[widgets]
+clock   = type=text x=0 y=34 w=100 h=16 field=time format="%-I:%M %p" ampm=small size=112 fg=#ffffff shadow=#1a0026
+date    = type=text x=0 y=50 w=100 h=5 field=time format="%A, %B %-d" size=26 fg=#ffe1ff shadow=#1a0026
+
+pill    = type=rect x=10 y=86 w=80 h=9 fill=#12001c opacity=55
+cpu_l   = type=text x=14 y=87 w=20 h=3 text="CPU" align=left size=18 fg=#f3c6ff
+cpu_b   = type=bar x=14 y=90 w=34 h=3 field=cpu.percent fill=#ff7ad9 track=#3a1046 warn=75 crit=90
+mem_l   = type=text x=52 y=87 w=20 h=3 text="MEM" align=left size=18 fg=#c6fff3
+mem_b   = type=bar x=52 y=90 w=34 h=3 field=mem.percent fill=#5cf2c8 track=#103a3a warn=80 crit=92

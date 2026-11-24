@@ -1,0 +1,20 @@
+# lava - a lava lamp of slow, merging blobs (trippy).
+# This theme comes with trvisionmaxd. To make your own version, copy the
+# whole folder and edit the copy's theme.txt:
+#   sudo cp -r /usr/share/trvisionmaxd/themes/lava /etc/trvisionmaxd/themes/my-lava
+#   sudoedit /etc/trvisionmaxd/themes/my-lava/theme.txt
+# Then run "sudo trvisionmaxd --pick" and choose my-lava. After later
+# edits, run "sudo systemctl restart trvisionmaxd" to see the change.
+# "man trvisionmaxd-theme" explains every setting in this file.
+
+background = video clip.mp4
+# Slow drift: 20 fps looks the same and costs a third less CPU.
+fps = 20
+font = DejaVu Sans:bold
+
+[widgets]
+clock   = type=text x=0 y=3 w=100 h=6 field=time format="%-I:%M %p" size=44 fg=#ffe9c2 shadow=#1a0410
+cpu_l   = type=text x=0 y=60 w=100 h=4 text="CPU" size=24 font="DejaVu Sans" fg=#ffcf9a shadow=#1a0410
+cpu_v   = type=text x=0 y=64 w=100 h=14 field=cpu.percent format=%.0f%% size=110 fg=#fff3dc shadow=#1a0410 warn=70 crit=90 warn_color=#ffd166 crit_color=#ff4d4d
+cpu_g   = type=graph x=8 y=80 w=84 h=10 field=cpu.percent min=0 max=100 fg=#fff3dc fill=#ff9a3d opacity=30 window=60
+temp_v  = type=text x=0 y=92 w=100 h=4 field=cpu.temp_package_c format="%.0f°C" size=24 font="DejaVu Sans" fg=#ffcf9a shadow=#1a0410 warn=75 crit=90 fallback=hide

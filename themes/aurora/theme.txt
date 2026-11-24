@@ -1,0 +1,24 @@
+# aurora - northern lights over a mountain lake (nature).
+# This theme comes with trvisionmaxd. To make your own version, copy the
+# whole folder and edit the copy's theme.txt:
+#   sudo cp -r /usr/share/trvisionmaxd/themes/aurora /etc/trvisionmaxd/themes/my-aurora
+#   sudoedit /etc/trvisionmaxd/themes/my-aurora/theme.txt
+# Then run "sudo trvisionmaxd --pick" and choose my-aurora. After later
+# edits, run "sudo systemctl restart trvisionmaxd" to see the change.
+# "man trvisionmaxd-theme" explains every setting in this file.
+
+background = video clip.mp4
+# Slow drift: 20 fps looks the same and costs a third less CPU.
+fps = 20
+font = DejaVu Sans
+
+[widgets]
+clock   = type=text x=0 y=4 w=100 h=11 field=time format="%-I:%M %p" ampm=small size=88 font="DejaVu Sans:bold" fg=#f2fff8 shadow=#020a10
+date    = type=text x=0 y=15 w=100 h=4 field=time format="%a, %b %-d" size=24 fg=#a8f5d8 shadow=#020a10
+
+panel   = type=rect x=4 y=76 w=92 h=21 fill=#010a10 opacity=58
+t_l     = type=text x=8 y=77 w=40 h=4 text="CPU temp" align=left size=20 fg=#7fd9c0
+t_v     = type=text x=52 y=77 w=40 h=4 field=cpu.temp_package_c format="%.0f°C" align=right size=20 fg=#f2fff8 warn=75 crit=90 fallback=n/a
+t_g     = type=graph x=8 y=81 w=84 h=8 field=cpu.temp_package_c min=30 max=100 fg=#3dffb0 fill=#3dffb0 opacity=20 warn=75 crit=90
+load_l  = type=text x=8 y=91 w=40 h=4 text="CPU" align=left size=20 fg=#7fd9c0
+load_v  = type=text x=52 y=91 w=40 h=4 field=cpu.percent format=%.0f%% align=right size=20 fg=#f2fff8 warn=75 crit=90

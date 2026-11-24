@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata. The modalias line lets hardware-matching tools
+     such as isenkram suggest this package when the cooler is plugged in.
+     It matches the same USB IDs as debian/trvisionmaxd.udev. -->
+<component type="console-application">
+  <id>io.github.christopher_straut.trvisionmaxd</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>trvisionmaxd</name>
+  <developer id="io.github.christopher_straut">
+    <name>Christopher Straut</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <url type="homepage">https://github.com/christopher-straut/trvisionmaxd</url>
+  <summary>Display system stats on the Thermalright Vision Max cooler LCD</summary>
+  <description>
+    <p>
+      trvisionmaxd drives the 480x854 LCD of the Thermalright Peerless
+      Assassin 120 Vision Max CPU cooler. Its themes can show a clock, CPU,
+      memory, and GPU load, temperatures, and disk and network speeds on
+      top of a colored background, a picture, or a looping video.
+    </p>
+    <p>
+      This is an independent project. It is not affiliated with, endorsed
+      by, or supported by Thermalright.
+    </p>
+  </description>
+  <categories>
+    <category>System</category>
+    <category>Monitor</category>
+  </categories>
+  <provides>
+    <binary>trvisionmaxd</binary>
+    <modalias>usb:v87ADp70DBd*</modalias>
+  </provides>
+</component>

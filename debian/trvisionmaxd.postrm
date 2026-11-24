@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+#DEBHELPER#
+
+# The trvisionmaxd user is left in place on purge (Debian practice: a
+# reused UID could inherit files the old user owned).
+if [ "$1" = purge ]; then
+    rmdir /etc/trvisionmaxd/themes /etc/trvisionmaxd 2>/dev/null || true
+fi
+
+exit 0

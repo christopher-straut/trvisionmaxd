@@ -1,0 +1,35 @@
+Source: trvisionmaxd
+Section: utils
+Priority: optional
+Maintainer: Christopher Straut <chris@straut.net>
+Build-Depends:
+ debhelper-compat (= 13),
+ libusb-1.0-0-dev,
+ libjpeg-dev,
+ libfreetype-dev,
+ libfontconfig-dev,
+ libavcodec-dev,
+ libavformat-dev,
+ libavutil-dev,
+ libswscale-dev,
+ fonts-dejavu-core
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+Homepage: https://github.com/christopher-straut/trvisionmaxd
+
+Package: trvisionmaxd
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, fonts-dejavu-core
+Description: display system stats on the Thermalright Vision Max cooler LCD
+ trvisionmaxd drives the 480x854 LCD of the Thermalright Peerless Assassin
+ 120 Vision Max CPU cooler (USB 87ad:70db). Its themes can show a clock,
+ CPU, memory, and GPU load, temperatures, and disk and network speeds on
+ top of a colored background, a picture, or a looping video.
+ .
+ Layouts are plain-text themes that are easy to copy and edit. Nine
+ themes come with the package, and six of the nine are animated. The
+ daemon runs as a sandboxed system service that starts at boot and waits
+ for the panel if the panel is not plugged in.
+ .
+ This is an independent project. It is not affiliated with, endorsed by,
+ or supported by Thermalright.

@@ -1,0 +1,16 @@
+# Build artifacts
+/trvisionmaxd
+/test_frame
+
+# Package build output (dpkg-buildpackage writes .deb to the parent dir;
+# debhelper writes scratch state under debian/)
+*.buildinfo
+*.changes
+debian/.debhelper/
+debian/debhelper-build-stamp
+debian/files
+debian/*.substvars
+debian/*.debhelper
+debian/*.debhelper.log
+debian/trvisionmaxd/
+debian/trvisionmaxd.dbg-symbols

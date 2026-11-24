@@ -1,0 +1,23 @@
+# ridges - layered mountains in an evening haze (nature, calm).
+# The default theme (used when no --theme is given).
+# This theme comes with trvisionmaxd. To make your own version, copy the
+# whole folder and edit the copy's theme.txt:
+#   sudo cp -r /usr/share/trvisionmaxd/themes/ridges /etc/trvisionmaxd/themes/my-ridges
+#   sudoedit /etc/trvisionmaxd/themes/my-ridges/theme.txt
+# Then run "sudo trvisionmaxd --pick" and choose my-ridges. After later
+# edits, run "sudo systemctl restart trvisionmaxd" to see the change.
+# "man trvisionmaxd-theme" explains every setting in this file.
+
+background = image background.jpg
+font = DejaVu Sans
+
+[widgets]
+clock   = type=text x=8 y=7 w=88 h=11 field=time format=%-I:%M align=left size=92 font="DejaVu Sans:bold" fg=#1d2350
+date    = type=text x=8 y=18 w=88 h=4 field=time format="%A, %B %-d" align=left size=24 fg=#3a3a70
+
+cpu_l   = type=text x=8 y=80 w=40 h=4 text="CPU" align=left size=22 fg=#a9a7d6
+cpu_v   = type=text x=48 y=80 w=44 h=4 field=cpu.percent format=%.0f%% align=right size=22 fg=#f1ecff warn=75 crit=90
+tmp_l   = type=text x=8 y=85 w=40 h=4 text="CPU temp" align=left size=22 fg=#a9a7d6
+tmp_v   = type=text x=48 y=85 w=44 h=4 field=cpu.temp_package_c format="%.0f°C" align=right size=22 fg=#f1ecff warn=75 crit=90 fallback=n/a
+mem_l   = type=text x=8 y=90 w=40 h=4 text="Memory" align=left size=22 fg=#a9a7d6
+mem_v   = type=text x=48 y=90 w=44 h=4 field=mem.percent format=%.0f%% align=right size=22 fg=#f1ecff warn=80 crit=92

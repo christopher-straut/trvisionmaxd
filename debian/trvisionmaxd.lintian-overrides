@@ -1,0 +1,8 @@
+# theme.txt is a theme's layout, which the daemon reads at run time. It is
+# data, not documentation, so it belongs next to the theme's background.
+package-contains-documentation-outside-usr-share-doc [usr/share/trvisionmaxd/themes/*/theme.txt]
+
+# The packaged themes are about 4 MB of backgrounds and video clips. The
+# package is built for amd64 only, so splitting them into an
+# Architecture: all package would save no mirror space.
+arch-dep-package-has-big-usr-share

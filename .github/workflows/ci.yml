@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build and test on Debian 13
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - uses: actions/checkout@v7
+
+      # Build dependencies come from debian/control, so a missing
+      # Build-Depends entry fails here rather than on a user's machine.
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends dpkg-dev
+          apt-get build-dep -y --no-install-recommends ./
+
+      - name: Build
+        run: make
+
+      - name: Unit tests
+        run: make test
+
+      # A full build (source and binary) so dpkg-source checks the
+      # version against debian/source/format.
+      - name: Build the Debian package
+        run: |
+          dpkg-buildpackage -us -uc
+
+      # Lint before moving the .deb files: lintian finds them through the
+      # .changes file, which lists them next to itself in the parent folder.
+      # Known false positives are in debian/trvisionmaxd.lintian-overrides.
+      - name: Lint the Debian package
+        run: |
+          apt-get install -y --no-install-recommends lintian
+          lintian --fail-on error,warning --pedantic --info ../trvisionmaxd_*_amd64.changes
+
+      - name: Collect the packages
+        run: |
+          mkdir -p dist
+          mv ../*.deb dist/
+
+      - name: Check the package
+        run: |
+          dpkg-deb --info dist/trvisionmaxd_*_amd64.deb
+          dpkg-deb --contents dist/trvisionmaxd_*_amd64.deb
+          for t in $(ls themes); do
+            dpkg-deb --contents dist/trvisionmaxd_*_amd64.deb |
+              grep -q "usr/share/trvisionmaxd/themes/$t/theme.txt" ||
+              { echo "theme $t is not in the package"; exit 1; }
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: trvisionmaxd-deb
+          path: dist/trvisionmaxd_*_amd64.deb
+          if-no-files-found: error
