@@ -1719,3 +1719,208 @@ int trvm_jpeg_splice(const uint8_t *jpeg, size_t jpeg_len,
     free(mo);
     return 0;
 }
+
+/* ------------------------------------------------------------------ */
+/* Still pictures: encode only what changed                            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A still theme sends a picture twice a second, and from one picture to
+ * the next very little changes: a digit of the clock, the end of a bar.
+ * On the packaged themes that is 1 to 2 percent of the picture. Encoding
+ * the whole picture each time spends nearly all of its work on pixels
+ * that came out the same.
+ *
+ * So the encoder keeps the last JPEG and a 64-bit hash of every MCU of
+ * the picture that JPEG holds. For a new picture the encoder hashes the
+ * MCUs again. Where no hash changed, the last JPEG is still right. Where
+ * a few changed, those MCUs are transformed from their new pixels and
+ * written into the last JPEG by the bitstream splice above, which
+ * rewrites only the restart intervals they sit in. Where much changed
+ * (the first picture, a different theme) the whole picture is encoded.
+ *
+ * A patched MCU is made from the new pixels alone, with the JPEG's own
+ * quantization tables, so the picture is as good as a full encode however
+ * long the patching goes on: nothing is decoded and encoded again.
+ *
+ * Two MCUs with different pixels get the same hash once in 2^64 tries.
+ * The MCU would then stay stale until its pixels change again.
+ */
+
+/* Past this many changed MCUs the whole picture is encoded instead. A
+ * tick of a packaged theme changes 15 to 40 MCUs of 1620. The limit also
+ * bounds the scratch memory for the changed MCUs, about 3 KB each. */
+#define STILL_MAX_PATCH_MCUS 128
+
+struct trvm_still {
+    uint8_t *jpeg;             /* the last picture, encoded            */
+    size_t   len;
+    int      valid;            /* jpeg and hash describe one picture   */
+    uint64_t hash[BS_MCUS];    /* per MCU of that picture, raster order */
+    struct trvm_splice_plan plan;  /* scratch: the changed MCUs        */
+    size_t   cap;              /* entries allocated in plan.mcus       */
+};
+
+int trvm_still_open(struct trvm_still **out)
+{
+    *out = calloc(1, sizeof **out);
+    return *out ? 0 : -1;
+}
+
+void trvm_still_close(struct trvm_still *s)
+{
+    if (!s)
+        return;
+    free(s->jpeg);
+    free(s->plan.mcus);
+    free(s);
+}
+
+/*
+ * Hash every MCU of the wire picture, read from the upright portrait.
+ * Wire (row y, col x) is portrait (row 853 - x, col y), so one portrait
+ * row is one wire column, and 16 portrait pixels in a row (48 bytes) are
+ * one MCU's share of that column. Each MCU takes in its 16 portrait rows
+ * in turn (6 for the last, narrower wire column), eight bytes at a time.
+ */
+static void still_hash_mcus(const uint8_t *portrait, uint64_t *hash)
+{
+    const uint64_t mult = 0x9E3779B97F4A7C15ull;
+    for (int i = 0; i < BS_MCUS; i++)
+        hash[i] = mult;
+    for (int py = 0; py < TRVM_PORTRAIT_H; py++) {
+        const int mc = (TRVM_PORTRAIT_H - 1 - py) / 16;
+        const uint8_t *row = portrait + (size_t)py * TRVM_PORTRAIT_W * 3;
+        for (int mr = 0; mr < BS_MCU_ROWS; mr++, row += 48) {
+            uint64_t h = hash[mr * BS_MCU_COLS + mc];
+            for (int k = 0; k < 48; k += 8) {
+                uint64_t w;
+                memcpy(&w, row + k, sizeof w);
+                h = (h ^ w) * mult;
+                h ^= h >> 29;
+            }
+            hash[mr * BS_MCU_COLS + mc] = h;
+        }
+    }
+}
+
+/*
+ * Digest one MCU of the picture for the splice: every block opaque, made
+ * from the portrait's pixels. Past the right edge of the wire picture
+ * (the last MCU column holds 6 real pixels of 16) the last real pixel is
+ * repeated, as libjpeg does when it encodes the whole picture. The luma
+ * blocks that lie wholly past the edge are left as the JPEG has them.
+ */
+static void still_plan_mcu(struct sp_mcu *m, const uint8_t *portrait)
+{
+    float yv[16][16], cb[16][16], cr[16][16];
+    for (int ly = 0; ly < 16; ly++)
+        for (int lx = 0; lx < 16; lx++) {
+            const int wy = 16 * m->mr + ly;
+            int wx = 16 * m->mc + lx;
+            if (wx > TRVM_WIRE_W - 1)
+                wx = TRVM_WIRE_W - 1;
+            const uint8_t *p = portrait +
+                ((size_t)(TRVM_PORTRAIT_H - 1 - wx) * TRVM_PORTRAIT_W + wy) * 3;
+            const float R = p[0], G = p[1], B = p[2];
+            yv[ly][lx] = 0.299f * R + 0.587f * G + 0.114f * B - 128.0f;
+            cb[ly][lx] = -0.168736f * R - 0.331264f * G + 0.5f * B;
+            cr[ly][lx] = 0.5f * R - 0.418688f * G - 0.081312f * B;
+        }
+
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2; j++) {
+            struct sp_block *blk = &m->y[i][j];
+            if (2 * m->mc + j >= TRVM_WIRE_BLK_COLS) {
+                blk->kind = SP_UNTOUCHED;
+                continue;
+            }
+            for (int r = 0; r < 8; r++)
+                for (int c = 0; c < 8; c++)
+                    blk->p.f[r * 8 + c] = yv[8 * i + r][8 * j + c];
+            blk->kind = SP_OPAQUE;
+            block_fdct_raw(&blk->p);
+        }
+
+    for (int cy = 0; cy < 8; cy++)
+        for (int cx = 0; cx < 8; cx++) {
+            m->cb.f[cy * 8 + cx] = 0.25f *
+                (cb[2 * cy][2 * cx] + cb[2 * cy][2 * cx + 1] +
+                 cb[2 * cy + 1][2 * cx] + cb[2 * cy + 1][2 * cx + 1]);
+            m->cr.f[cy * 8 + cx] = 0.25f *
+                (cr[2 * cy][2 * cx] + cr[2 * cy][2 * cx + 1] +
+                 cr[2 * cy + 1][2 * cx] + cr[2 * cy + 1][2 * cx + 1]);
+        }
+    m->ckind = SP_OPAQUE;
+    block_fdct_raw(&m->cb);
+    block_fdct_raw(&m->cr);
+}
+
+/* Write the MCUs whose hash changed into the last JPEG. Returns 0 with
+ * the JPEG replaced, or -1 with the JPEG as it was (the caller then
+ * encodes the whole picture). */
+static int still_patch(struct trvm_still *s, const uint8_t *portrait,
+                       const uint64_t *hash, size_t n_changed)
+{
+    if (n_changed > s->cap) {
+        struct sp_mcu *m = realloc(s->plan.mcus, n_changed * sizeof *m);
+        if (!m)
+            return -1;
+        s->plan.mcus = m;
+        s->cap = n_changed;
+    }
+    size_t k = 0;
+    for (int i = 0; i < BS_MCUS; i++) {
+        if (hash[i] == s->hash[i])
+            continue;
+        struct sp_mcu *m = &s->plan.mcus[k++];
+        m->mr = i / BS_MCU_COLS;
+        m->mc = i % BS_MCU_COLS;
+        still_plan_mcu(m, portrait);
+    }
+    s->plan.n = k;
+
+    uint8_t *out = NULL;
+    size_t out_len = 0;
+    if (splice_bitstream(s->jpeg, s->len, &s->plan, &out, &out_len) != 0)
+        return -1;
+    if (out_len > (size_t)TRVM_JPEG_PAYLOAD_CAP) {
+        free(out);
+        return -1;
+    }
+    free(s->jpeg);
+    s->jpeg = out;
+    s->len = out_len;
+    return 0;
+}
+
+int trvm_still_encode(struct trvm_still *s, const uint8_t *portrait,
+                      const uint8_t **jpeg, size_t *jpeg_len)
+{
+    uint64_t hash[BS_MCUS];
+    still_hash_mcus(portrait, hash);
+
+    size_t n_changed = 0;
+    for (int i = 0; s->valid && i < BS_MCUS; i++)
+        n_changed += hash[i] != s->hash[i];
+
+    if (!s->valid || n_changed > STILL_MAX_PATCH_MCUS ||
+        (n_changed > 0 && still_patch(s, portrait, hash, n_changed) != 0)) {
+        /* The whole picture, with the restart markers the patching
+         * needs (the layout of a cached video frame). */
+        uint8_t *buf = NULL;
+        size_t len = 0;
+        if (trvm_jpeg_encode_video_frame(portrait, &buf, &len) != 0) {
+            s->valid = 0;
+            return -1;
+        }
+        free(s->jpeg);
+        s->jpeg = buf;
+        s->len = len;
+        s->valid = 1;
+    }
+    memcpy(s->hash, hash, sizeof hash);
+    *jpeg = s->jpeg;
+    *jpeg_len = s->len;
+    return 0;
+}

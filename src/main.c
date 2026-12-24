@@ -609,6 +609,11 @@ static void run_theme(struct trvm_theme *th, struct trvm_render *r,
      * (video frames come far faster). Rates first appear ~0.5 s in. */
     long long last_sample_ms = mono_now_ms();
 
+    /* The encoder for still frames, which re-encodes only the parts of the
+     * picture that changed since the frame before. Opened at the first
+     * still frame. */
+    struct trvm_still *still = NULL;
+
     while (!run_stopped(ctl)) {
         /* (Re)connect if we don't have a live connection yet. */
         if (*lcdp == NULL && !lcd_try_connect(lcdp)) {
@@ -703,7 +708,12 @@ static void run_theme(struct trvm_theme *th, struct trvm_render *r,
             run_wait(ctl, TICK_US / 1000);
             continue;
         }
-        int rc2 = usb_lcd_send_frame(*lcdp, portrait);
+        const uint8_t *jpeg = NULL;
+        size_t jpeg_len = 0;
+        int rc2 = TRVM_ERR_JPEG;
+        if ((still || trvm_still_open(&still) == 0) &&
+            trvm_still_encode(still, portrait, &jpeg, &jpeg_len) == 0)
+            rc2 = usb_lcd_send_jpeg(*lcdp, jpeg, jpeg_len);
         if (rc2 != 0) {
             fprintf(stderr, "send failed (rc=%d): %s, reconnecting...\n",
                     rc2, err_code_msg(rc2));
@@ -722,6 +732,7 @@ static void run_theme(struct trvm_theme *th, struct trvm_render *r,
 
     if (vv)
         trvm_video_close(vv);
+    trvm_still_close(still);
 }
 
 /* The daemon: show the theme until SIGINT / SIGTERM. A theme that is
