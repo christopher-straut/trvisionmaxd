@@ -101,6 +101,9 @@ int trvm_jpeg_write_file(const char *path, const uint8_t *rgb, int w, int h,
 
 /*
  * Decode a JPEG file of any size into a tightly packed RGB888 buffer.
+ * A photo that carries an EXIF orientation tag (a phone held upright
+ * stores a sideways picture plus the tag) comes back upright, so *w and
+ * *h are the upright picture's size.
  * Returns 0 with *out (malloc'd; caller frees), *w and *h set, or -1 if
  * the file is missing or undecodable.
  */

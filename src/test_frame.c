@@ -149,8 +149,12 @@ static uint8_t *raw_decode(const uint8_t *jpeg, size_t len, int *w, int *h)
     return out;
 }
 
-/* Write an RGB buffer as a JPEG file (test fixture for image backgrounds). */
-static int write_jpeg_file(const char *path, const uint8_t *rgb, int w, int h)
+/* Write an RGB buffer as a JPEG file (test fixture for image backgrounds),
+ * with an APP1 marker (where a camera puts its EXIF block) if `app1` is
+ * not NULL. */
+static int write_jpeg_file_app1(const char *path, const uint8_t *rgb,
+                                int w, int h,
+                                const uint8_t *app1, unsigned app1_len)
 {
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
@@ -166,6 +170,8 @@ static int write_jpeg_file(const char *path, const uint8_t *rgb, int w, int h)
     jpeg_set_defaults(&c);
     jpeg_set_quality(&c, 95, TRUE);
     jpeg_start_compress(&c, TRUE);
+    if (app1)
+        jpeg_write_marker(&c, JPEG_APP0 + 1, app1, app1_len);
     for (int y = 0; y < h; y++) {
         JSAMPROW row = (JSAMPROW)(rgb + (size_t)y * w * 3);
         jpeg_write_scanlines(&c, &row, 1);
@@ -174,6 +180,11 @@ static int write_jpeg_file(const char *path, const uint8_t *rgb, int w, int h)
     jpeg_destroy_compress(&c);
     fclose(f);
     return 0;
+}
+
+static int write_jpeg_file(const char *path, const uint8_t *rgb, int w, int h)
+{
+    return write_jpeg_file_app1(path, rgb, w, h, NULL, 0);
 }
 
 /* The wire encoder rotates the upright portrait 90deg CW into 854x480: portrait
@@ -1812,6 +1823,88 @@ static int ends_with(const char *s, const char *suffix)
     return ls >= lx && strcmp(s + ls - lx, suffix) == 0;
 }
 
+/* A photo's EXIF orientation tag is honored: the decoder returns the
+ * picture upright. The fixture is 48x32 with one color per quarter, and
+ * each orientation moves the quarters to known corners. */
+static void test_jpeg_exif_orientation(void)
+{
+    enum { TL, TR, BL, BR };
+    static const uint8_t color[4][3] = {
+        { 255, 0, 0 }, { 0, 0, 255 }, { 0, 255, 0 }, { 255, 255, 255 },
+    };
+    /* For each orientation: which stored quarter shows at the upright
+     * picture's top left, top right, bottom left, bottom right. */
+    static const int expect[9][4] = {
+        { 0 },
+        { TL, TR, BL, BR },   /* 1: stored upright           */
+        { TR, TL, BR, BL },   /* 2: mirrored left to right   */
+        { BR, BL, TR, TL },   /* 3: half turn                */
+        { BL, BR, TL, TR },   /* 4: mirrored top to bottom   */
+        { TL, BL, TR, BR },   /* 5: flipped over a diagonal  */
+        { BL, TL, BR, TR },   /* 6: quarter turn             */
+        { BR, TR, BL, TL },   /* 7: the other diagonal       */
+        { TR, BR, TL, BL },   /* 8: quarter turn, other way  */
+    };
+    const int sw = 48, sh = 32;
+    uint8_t src[48 * 32 * 3];
+    for (int y = 0; y < sh; y++)
+        for (int x = 0; x < sw; x++) {
+            const uint8_t *c = color[(y >= sh / 2) * 2 + (x >= sw / 2)];
+            px_put(src, sw, x, y, c[0], c[1], c[2]);
+        }
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/exif.jpg", tmp_root());
+
+    for (int o = 1; o <= 8; o++) {
+        /* "Exif\0\0", then a TIFF file with one directory entry: tag
+         * 0x0112 (orientation), type 3 (SHORT), count 1, the value.
+         * Odd orientations are written little-endian ("II"), even ones
+         * big-endian ("MM"), so both byte orders are read. */
+        const uint8_t le[] = { 'E','x','i','f',0,0, 'I','I',42,0, 8,0,0,0,
+                               1,0, 0x12,0x01, 3,0, 1,0,0,0,
+                               (uint8_t)o,0,0,0, 0,0,0,0 };
+        const uint8_t be[] = { 'E','x','i','f',0,0, 'M','M',0,42, 0,0,0,8,
+                               0,1, 0x01,0x12, 0,3, 0,0,0,1,
+                               0,(uint8_t)o,0,0, 0,0,0,0 };
+        write_jpeg_file_app1(path, src, sw, sh, (o & 1) ? le : be,
+                             sizeof le);
+        uint8_t *px = NULL;
+        int w = 0, h = 0;
+        int ok = trvm_jpeg_decode_file(path, &px, &w, &h) == 0 &&
+                 w == (o >= 5 ? sh : sw) && h == (o >= 5 ? sw : sh);
+        for (int q = 0; ok && q < 4; q++) {
+            int r, g, b;
+            block_mean(px, w, (q & 1) ? w * 3 / 4 - 3 : w / 4 - 3,
+                       (q & 2) ? h * 3 / 4 - 3 : h / 4 - 3, 6, &r, &g, &b);
+            const uint8_t *c = color[expect[o][q]];
+            ok = near(r, c[0]) && near(g, c[1]) && near(b, c[2]);
+        }
+        char msg[64];
+        snprintf(msg, sizeof msg, "jpeg: EXIF orientation %d is upright", o);
+        CHECK(ok, msg);
+        free(px);
+    }
+
+    /* No EXIF block, and a broken one (the directory offset points past
+     * the block): the picture comes back as stored. */
+    const uint8_t bad[] = { 'E','x','i','f',0,0, 'I','I',42,0, 0xF0,0,0,0,
+                            1,0, 0x12,0x01, 3,0, 1,0,0,0, 6,0,0,0 };
+    for (int broken = 0; broken < 2; broken++) {
+        write_jpeg_file_app1(path, src, sw, sh, broken ? bad : NULL,
+                             sizeof bad);
+        uint8_t *px = NULL;
+        int w = 0, h = 0, r = 0, g = 0, b = 0;
+        int ok = trvm_jpeg_decode_file(path, &px, &w, &h) == 0 &&
+                 w == sw && h == sh;
+        if (ok)
+            block_mean(px, w, w / 4 - 3, h / 4 - 3, 6, &r, &g, &b);
+        CHECK(ok && near(r, 255) && near(g, 0) && near(b, 0),
+              broken ? "jpeg: a broken EXIF block leaves the picture as stored"
+                     : "jpeg: no EXIF block leaves the picture as stored");
+        free(px);
+    }
+}
+
 static void test_font_find(void)
 {
     char path[PATH_MAX], dir[PATH_MAX], file[PATH_MAX + 16];
@@ -2690,6 +2783,7 @@ int main(void)
     test_fractional_boxes();
     test_font_find();
     test_video_cache_limit();
+    test_jpeg_exif_orientation();
     test_field_gib_names();
     test_splice_opaque_color();
     test_sampler_window();

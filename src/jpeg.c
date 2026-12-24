@@ -267,6 +267,96 @@ int trvm_jpeg_write_file(const char *path, const uint8_t *rgb, int w, int h,
     return fclose(f) == 0 ? 0 : -1;
 }
 
+/* The EXIF orientation tag (1..8) from the APP1 markers saved while the
+ * header was read. 1 means the picture is stored upright, and is also the
+ * answer when the file has no tag or the EXIF block is malformed.
+ *
+ * An EXIF block is "Exif\0\0" followed by a TIFF file: a byte-order mark
+ * ("II" little-endian, "MM" big-endian), the number 42, and the offset of
+ * the first directory, whose 12-byte entries are tag, type, count, value.
+ * Orientation is tag 0x0112, one SHORT (type 3). */
+static int exif_orientation(const struct jpeg_decompress_struct *cinfo)
+{
+    for (jpeg_saved_marker_ptr m = cinfo->marker_list; m; m = m->next) {
+        if (m->marker != JPEG_APP0 + 1 || m->data_length < 6 + 8 ||
+            memcmp(m->data, "Exif\0\0", 6) != 0)
+            continue;
+        const uint8_t *t = m->data + 6;
+        const size_t n = m->data_length - 6;
+        const int le = (t[0] == 'I' && t[1] == 'I');
+        if (!le && !(t[0] == 'M' && t[1] == 'M'))
+            return 1;
+#define EXIF16(p) (le ? (unsigned)((p)[0] | (p)[1] << 8) \
+                      : (unsigned)((p)[0] << 8 | (p)[1]))
+#define EXIF32(p) (le ? ((size_t)EXIF16(p) | (size_t)EXIF16((p) + 2) << 16) \
+                      : ((size_t)EXIF16(p) << 16 | (size_t)EXIF16((p) + 2)))
+        if (EXIF16(t + 2) != 42)
+            return 1;
+        const size_t ifd = EXIF32(t + 4);
+        if (ifd > n - 2)
+            return 1;
+        const unsigned count = EXIF16(t + ifd);
+        for (unsigned i = 0; i < count; i++) {
+            const size_t e = ifd + 2 + (size_t)i * 12;
+            if (e + 12 > n)
+                return 1;
+            if (EXIF16(t + e) != 0x0112)
+                continue;
+            if (EXIF16(t + e + 2) != 3 || EXIF32(t + e + 4) != 1)
+                return 1;
+            const unsigned v = EXIF16(t + e + 8);
+            return (v >= 1 && v <= 8) ? (int)v : 1;
+        }
+#undef EXIF16
+#undef EXIF32
+        return 1;
+    }
+    return 1;
+}
+
+/* Turn stored pixels (sw x sh) upright for EXIF orientation 2..8. Returns
+ * a new malloc'd buffer with its size in *dw / *dh (5..8 swap width and
+ * height), or NULL when out of memory. For each orientation the EXIF
+ * standard says which side of the upright picture the stored row 0 and
+ * column 0 are. The source pixel (sx, sy) for upright pixel (x, y) follows
+ * from that:
+ *   2  row 0 top,    col 0 right   mirrored left to right
+ *   3  row 0 bottom, col 0 right   half turn
+ *   4  row 0 bottom, col 0 left    mirrored top to bottom
+ *   5  row 0 left,   col 0 top     flipped over the diagonal
+ *   6  row 0 right,  col 0 top     camera turned a quarter turn (most
+ *                                  upright phone photos)
+ *   7  row 0 right,  col 0 bottom  flipped over the other diagonal
+ *   8  row 0 left,   col 0 bottom  camera turned the other way */
+static uint8_t *exif_upright(const uint8_t *src, int sw, int sh, int orient,
+                             int *dw, int *dh)
+{
+    const int swap = orient >= 5;
+    const int w = swap ? sh : sw, h = swap ? sw : sh;
+    uint8_t *dst = malloc((size_t)w * (size_t)h * 3);
+    if (!dst)
+        return NULL;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            int sx, sy;
+            switch (orient) {
+            case 2:  sx = sw - 1 - x; sy = y;          break;
+            case 3:  sx = sw - 1 - x; sy = sh - 1 - y; break;
+            case 4:  sx = x;          sy = sh - 1 - y; break;
+            case 5:  sx = y;          sy = x;          break;
+            case 6:  sx = y;          sy = sh - 1 - x; break;
+            case 7:  sx = sw - 1 - y; sy = sh - 1 - x; break;
+            default: sx = sw - 1 - y; sy = x;          break;   /* 8 */
+            }
+            memcpy(dst + ((size_t)y * w + x) * 3,
+                   src + ((size_t)sy * sw + sx) * 3, 3);
+        }
+    }
+    *dw = w;
+    *dh = h;
+    return dst;
+}
+
 int trvm_jpeg_decode_file(const char *path, uint8_t **out, int *w, int *h)
 {
     struct jpeg_error_mgr jerr;
@@ -293,7 +383,11 @@ int trvm_jpeg_decode_file(const char *path, uint8_t **out, int *w, int *h)
     }
 
     jpeg_stdio_src(&cinfo, f);
+    /* Keep the APP1 markers: the EXIF block, with the orientation tag,
+     * is one of them. */
+    jpeg_save_markers(&cinfo, JPEG_APP0 + 1, 0xFFFF);
     jpeg_read_header(&cinfo, TRUE);
+    const int orient = exif_orientation(&cinfo);
     cinfo.out_color_space = JCS_RGB;
     jpeg_start_decompress(&cinfo);
 
@@ -312,6 +406,21 @@ int trvm_jpeg_decode_file(const char *path, uint8_t **out, int *w, int *h)
     jpeg_finish_decompress(&cinfo);
     jpeg_destroy_decompress(&cinfo);
     fclose(f);
+
+    /* A camera stores the pixels the way its sensor sits and notes in the
+     * orientation tag how the camera was held. Turn the picture upright,
+     * as every photo viewer does. */
+    if (orient > 1) {
+        int uw, uh;
+        uint8_t *up = exif_upright(pixels, sw, sh, orient, &uw, &uh);
+        free(pixels);
+        if (!up)
+            return -1;
+        *out = up;
+        *w = uw;
+        *h = uh;
+        return 0;
+    }
 
     *out = pixels;
     *w = sw;
