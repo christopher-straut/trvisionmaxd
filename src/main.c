@@ -836,7 +836,8 @@ out:
  *
  * A small full-screen terminal menu (plain ANSI escapes and termios).
  * The highlighted theme plays on the cooler itself. Enter writes THEME= to
- * the service config and restarts the service; Esc / q / Ctrl-C put everything back.
+ * the service config and restarts the service; Esc / q / Ctrl-C put everything back,
+ * and so does losing the terminal.
  *
  * Only one program can drive the panel, so a running service is stopped for the
  * duration (that, and writing /etc, is why the picker needs root). All of the
@@ -1179,13 +1180,28 @@ static void pick_wait(void *user, long ms)
         long long left = deadline - mono_now_ms();
         struct pollfd pfd = { p->tty_fd, POLLIN, 0 };
         int pr = poll(&pfd, 1, left > 0 ? (int)left : 0);
-        if (pr > 0 && (pfd.revents & POLLIN)) {
-            char buf[16];
-            ssize_t n = read(p->tty_fd, buf, sizeof buf);
-            if (n > 0) {
-                pick_key(p, buf, n);
-                if (p->action == PICK_MOVED)
-                    pick_draw(p);
+        if (pr > 0) {
+            /* A terminal that is gone (closed window, dropped SSH
+             * session) shows up as a hangup or an error from poll, or as
+             * a failed read. */
+            int gone = (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
+            if (!gone && (pfd.revents & POLLIN)) {
+                char buf[16];
+                ssize_t n = read(p->tty_fd, buf, sizeof buf);
+                if (n > 0) {
+                    pick_key(p, buf, n);
+                    if (p->action == PICK_MOVED)
+                        pick_draw(p);
+                } else if (n < 0 && errno != EINTR && errno != EAGAIN) {
+                    gone = 1;
+                }
+            }
+            if (gone) {
+                /* Cancel, so the picker starts the service again, and so
+                 * this loop doesn't spin on a dead terminal. */
+                p->action = PICK_CANCEL;
+                p->stop = 1;
+                return;
             }
         }
         if (left <= 0)
@@ -1243,6 +1259,18 @@ static int cmd_pick(void)
         fprintf(stderr, "error: --pick needs a terminal\n");
         return 1;
     }
+
+    /* From here on the service is stopped, so every way out must go
+     * through the end of this function, which starts the service again.
+     * A closed terminal (SIGHUP) and Ctrl-\ (SIGQUIT) would kill the
+     * picker on the spot and leave the cooler on its logo, so both cancel
+     * the picker the way Ctrl-C does. */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_sigint;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGHUP, &sa, NULL);
+    sigaction(SIGQUIT, &sa, NULL);
 
     if (was_active) {
         printf("Pausing the trvisionmaxd service while you choose...\n");
