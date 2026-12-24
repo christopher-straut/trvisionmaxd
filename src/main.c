@@ -343,26 +343,34 @@ static int load_theme(const char *theme_spec, struct trvm_theme **th_out,
     return 0;
 }
 
-static void load_theme_or_die(const char *theme_spec,
-                              struct trvm_theme **th_out,
-                              char *dir_out, size_t dir_len)
+/* Load a theme and open its renderer. A theme can fail at either step:
+ * theme.txt is checked by the load, and the files the theme names (the
+ * background picture, the fonts) are opened by the renderer. Returns 0,
+ * or an exit code (2 not found, 3 invalid, 4 out of memory) after
+ * printing why. */
+static int open_theme(const char *theme_spec, struct trvm_theme **th_out,
+                      struct trvm_render **r_out,
+                      char *dir_out, size_t dir_len)
 {
-    int rc = load_theme(theme_spec, th_out, dir_out, dir_len);
+    struct trvm_theme *th = NULL;
+    int rc = load_theme(theme_spec, &th, dir_out, dir_len);
     if (rc != 0)
-        exit(rc);
-}
-
-/* Shared "open renderer + init sampler + print startup note" block. */
-static void open_render_or_die(struct trvm_theme *th,
-                               struct trvm_render **r_out)
-{
+        return rc;
     struct trvm_render *r = NULL;
-    int rc = trvm_render_open(&r, th);
+    rc = trvm_render_open(&r, th);
     if (rc != 0) {
-        fprintf(stderr, "error: %s\n", err_code_msg(rc));
-        exit(3);
+        trvm_theme_free(th);
+        if (rc == TRVM_ERR_NO_MEM) {
+            fprintf(stderr, "error: out of memory\n");
+            return 4;
+        }
+        fprintf(stderr, "error: theme '%s' invalid: %s\n",
+                dir_out, err_code_msg(rc));
+        return 3;
     }
+    *th_out = th;
     *r_out = r;
+    return 0;
 }
 
 /* Does any widget show a gpu.* field? Only then is NVIDIA's library
@@ -714,14 +722,16 @@ static void run_theme(struct trvm_theme *th, struct trvm_render *r,
 }
 
 /* The daemon: show the theme until SIGINT / SIGTERM. A theme that is
- * missing (say, removed by an upgrade) or broken (a bad edit) falls back
- * to the default theme, so the panel keeps working; the daemon gives up
- * only if the default can't load either. */
+ * missing (say, removed by an upgrade) or broken (a bad edit, a missing
+ * background picture or font) falls back to the default theme, so the
+ * panel keeps working; the daemon gives up only if the default can't be
+ * used either. */
 static void daemon_run(const char *theme_spec)
 {
     struct trvm_theme *th = NULL;
+    struct trvm_render *r = NULL;
     char dir[PATH_MAX];
-    int lrc = load_theme(theme_spec, &th, dir, sizeof(dir));
+    int lrc = open_theme(theme_spec, &th, &r, dir, sizeof(dir));
     if (lrc == 2 || lrc == 3) {
         const int is_default = !theme_spec || !theme_spec[0] ||
                                strcmp(theme_spec, TRVM_DEFAULT_THEME) == 0;
@@ -729,13 +739,11 @@ static void daemon_run(const char *theme_spec)
             fprintf(stderr, "warning: showing the default theme '%s' "
                     "instead of '%s' (see the error above)\n",
                     TRVM_DEFAULT_THEME, theme_spec);
-            lrc = load_theme(TRVM_DEFAULT_THEME, &th, dir, sizeof(dir));
+            lrc = open_theme(TRVM_DEFAULT_THEME, &th, &r, dir, sizeof(dir));
         }
     }
     if (lrc != 0)
         exit(lrc);
-    struct trvm_render *r = NULL;
-    open_render_or_die(th, &r);
     struct trvm_sampler *s = NULL;
     init_sampler_or_die(&s, th);
 
@@ -758,10 +766,11 @@ static void daemon_run(const char *theme_spec)
 static int cmd_preview(const char *theme_spec, const char *out_path)
 {
     struct trvm_theme *th = NULL;
-    char dir[PATH_MAX];
-    load_theme_or_die(theme_spec, &th, dir, sizeof(dir));
     struct trvm_render *r = NULL;
-    open_render_or_die(th, &r);
+    char dir[PATH_MAX];
+    int orc = open_theme(theme_spec, &th, &r, dir, sizeof(dir));
+    if (orc != 0)
+        exit(orc);
     struct trvm_sampler *s = NULL;
     init_sampler_or_die(&s, th);
 
