@@ -1306,8 +1306,16 @@ static int cmd_pick(void)
                      "\033[31mThis theme has an error: %.150s\033[0m",
                      err[0] ? err : err_code_msg(rc));
             pick_draw(&p);
-            while (p.action == PICK_NONE)
+            /* Only a move or a cancel ends this wait. Enter is ignored
+             * while the theme has an error, because saving that theme
+             * would leave the service showing the default theme. */
+            while (p.action == PICK_NONE) {
                 pick_wait(&p, 1000);
+                if (p.action == PICK_ACCEPT) {
+                    p.action = PICK_NONE;
+                    p.stop = 0;
+                }
+            }
         } else {
             if (th->bg.kind == TRVM_BG_VIDEO) {
                 snprintf(p.status, sizeof p.status,
