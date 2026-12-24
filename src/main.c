@@ -45,24 +45,30 @@
 #define STATIC_TICK_NS        (500 * 1000 * 1000)
 #define STATIC_TICK_OFFSET_NS (5 * 1000 * 1000)
 
-/* Sleep until STATIC_TICK_OFFSET_NS past the next half second of the wall
- * clock. An absolute CLOCK_REALTIME sleep stays aligned even if a frame
- * took a while, and returns early (EINTR) on SIGINT/SIGTERM. */
-static void sleep_to_next_tick(void)
+/* Nanoseconds until STATIC_TICK_OFFSET_NS past the next half second of
+ * the wall clock: always more than 0 and at most one tick plus the
+ * offset. */
+static long ns_to_next_tick(void)
 {
     struct timespec now;
-    if (clock_gettime(CLOCK_REALTIME, &now) != 0) {
-        usleep(STATIC_TICK_NS / 1000);
-        return;
-    }
+    if (clock_gettime(CLOCK_REALTIME, &now) != 0)
+        return STATIC_TICK_NS;
     long slot = now.tv_nsec / STATIC_TICK_NS + 1;   /* next tick */
-    struct timespec next = { now.tv_sec, slot * STATIC_TICK_NS +
-                                         STATIC_TICK_OFFSET_NS };
-    if (next.tv_nsec >= 1000000000L) {
-        next.tv_sec += next.tv_nsec / 1000000000L;
-        next.tv_nsec %= 1000000000L;
-    }
-    clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &next, NULL);
+    return slot * STATIC_TICK_NS + STATIC_TICK_OFFSET_NS - now.tv_nsec;
+}
+
+/* Sleep until the next tick. The wait is worked out fresh each time, so
+ * the ticks stay aligned even if a frame took a while, and the sleep
+ * returns early (EINTR) on SIGINT/SIGTERM. The sleep is a relative one on
+ * purpose: an absolute CLOCK_REALTIME sleep waits for the wall clock to
+ * reach the target, so a clock set back by an hour would stop the frames
+ * for an hour and the screen would show its logo. A relative sleep ends
+ * after one tick whatever happens to the wall clock. */
+static void sleep_to_next_tick(void)
+{
+    const long ns = ns_to_next_tick();
+    const struct timespec d = { ns / 1000000000L, ns % 1000000000L };
+    nanosleep(&d, NULL);
 }
 
 /* How long to wait before re-attempting a (re)connect while the device is
@@ -476,12 +482,7 @@ static void run_wait(const struct run_ctl *ctl, long ms)
 /* Milliseconds until the next static-theme tick (see sleep_to_next_tick). */
 static long ms_to_next_tick(void)
 {
-    struct timespec now;
-    if (clock_gettime(CLOCK_REALTIME, &now) != 0)
-        return STATIC_TICK_NS / 1000000;
-    long slot = now.tv_nsec / STATIC_TICK_NS + 1;
-    long next = slot * STATIC_TICK_NS + STATIC_TICK_OFFSET_NS;
-    return (next - now.tv_nsec) / 1000000 + 1;
+    return ns_to_next_tick() / 1000000 + 1;
 }
 
 /* Loading screen while a video background builds its frame cache (which
