@@ -1,7 +1,12 @@
 name: CI
 
+# One run per change: a pull request runs once, and so does a push to
+# main or a version tag. (A plain "push" trigger also fired for every
+# pull request branch, so each change ran twice.)
 on:
   push:
+    branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -56,8 +61,19 @@ jobs:
               { echo "theme $t is not in the package"; exit 1; }
           done
 
+      # Every run keeps its package for a week, so a fix can be tried on
+      # a real cooler before a release. The package file carries the
+      # version of the last release, so the artifact is named after the
+      # commit to tell a test build from the release file.
+      - name: Name the artifact
+        id: artifact
+        env:
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: echo "name=trvisionmaxd-deb-$(echo "$SHA" | cut -c1-7)" >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@v7
         with:
-          name: trvisionmaxd-deb
+          name: ${{ steps.artifact.outputs.name }}
           path: dist/trvisionmaxd_*_amd64.deb
           if-no-files-found: error
+          retention-days: 7
