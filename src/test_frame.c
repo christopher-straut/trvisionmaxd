@@ -1625,6 +1625,108 @@ static void test_render_image_background(void)
     trvm_theme_free(th);
 }
 
+/* A theme with a background picture paints its never-changing widgets
+ * into the picture once. Its frames must still come out exactly as if
+ * every widget were painted in theme order, for every order the theme
+ * can put static and changing widgets in. */
+static void test_render_baked_widgets(void)
+{
+    static const char *widgets =
+        /* static, before anything else: baked */
+        "p1  = type=rect x=5 y=5 w=90 h=20 fill=#203040 opacity=60\n"
+        "l1  = type=text x=6 y=6 w=40 h=6 text=\"Label one\"\n"
+        /* changing */
+        "v1  = type=text x=50 y=6 w=40 h=6 field=cpu.percent format=%.0f%%\n"
+        /* static, over the changing text before it: must stay on top */
+        "p2  = type=rect x=60 y=4 w=20 h=10 fill=#ff0000 opacity=50\n"
+        /* static, over that unbaked rect: must stay on top of it too */
+        "l2  = type=text x=62 y=5 w=16 h=4 text=\"Top\" fg=#00ff00\n"
+        /* static, clear of every changing widget: baked */
+        "p3  = type=rect x=5 y=40 w=90 h=30 fill=#000000 opacity=70\n"
+        "l3  = type=text x=8 y=42 w=30 h=5 text=\"Mem\"\n"
+        /* changing: a bar with overlay text, a second value */
+        "b1  = type=bar x=40 y=42 w=50 h=5 field=mem.percent overlay=yes\n"
+        "v2  = type=text x=8 y=50 w=80 h=8 field=time format=%H:%M:%S\n"
+        /* static, right under the bar with overlay text: left unbaked */
+        "l4  = type=text x=40 y=47.5 w=50 h=3 text=\"under the bar\"\n";
+    char dir[160], dir0[160], img[PATH_MAX], txt[2048], err[192];
+    snprintf(dir, sizeof dir, "%s/theme-bake", tmp_root());
+    snprintf(dir0, sizeof dir0, "%s/theme-bake0", tmp_root());
+    snprintf(txt, sizeof txt, "background = image background.jpg\n[widgets]\n%s",
+             widgets);
+
+    /* A background with detail, so a wrong blend shows. */
+    const int sw = 240, sh = 427;
+    uint8_t *src = malloc((size_t)sw * sh * 3);
+    uint8_t *bg = malloc((size_t)PW * PH * 3);
+    uint8_t *want = malloc((size_t)PW * PH * 3);
+    uint8_t *got = malloc((size_t)PW * PH * 3);
+    struct trvm_theme *th0 = NULL, *tha = NULL, *thb = NULL;
+    struct trvm_render *r0 = NULL, *ra = NULL, *rb = NULL;
+    if (!src || !bg || !want || !got) {
+        g_failures++;
+        goto out;
+    }
+    for (int y = 0; y < sh; y++)
+        for (int x = 0; x < sw; x++)
+            px_put(src, sw, x, y, (uint8_t)(x + y), (uint8_t)(x * 2),
+                   (uint8_t)(255 - y / 2));
+    int ok = write_theme(dir, txt) == 0 &&
+             write_theme(dir0, "background = image background.jpg\n"
+                               "[widgets]\n") == 0;
+    snprintf(img, sizeof img, "%s/background.jpg", dir);
+    ok = ok && write_jpeg_file(img, src, sw, sh) == 0;
+    snprintf(img, sizeof img, "%s/background.jpg", dir0);
+    ok = ok && write_jpeg_file(img, src, sw, sh) == 0;
+    ok = ok && trvm_theme_load(dir0, &th0, err, sizeof err) == 0 &&
+         trvm_render_open(&r0, th0) == 0 &&
+         trvm_theme_load(dir, &tha, err, sizeof err) == 0 &&
+         trvm_render_open(&ra, tha) == 0 &&
+         trvm_theme_load(dir, &thb, err, sizeof err) == 0 &&
+         trvm_render_open(&rb, thb) == 0;
+    if (!ok) {
+        CHECK(0, "baked widgets: fixtures build");
+        goto out;
+    }
+    struct trvm_snap snap;
+    memset(&snap, 0, sizeof snap);
+    /* The bare background: what a theme without widgets draws. */
+    trvm_render_frame(r0, &snap, bg);
+
+    int same = 1;
+    for (int step = 0; step < 4 && same; step++) {
+        memset(&snap, 0, sizeof snap);
+        snap.seq = (unsigned long)step + 1;
+        snap.have_cpu_pct = step != 2;          /* the text goes away once */
+        snap.cpu_pct = 7.0 + 31.0 * step;
+        snap.have_mem_pct = 1;
+        snap.mem_pct = 20.0 + 25.0 * step;
+        snap.have_time = 1;
+        snap.time_tm.tm_hour = 12;
+        snap.time_tm.tm_min = 34;
+        snap.time_tm.tm_sec = 50 + step;
+        /* Every widget in theme order, over the bare background... */
+        memcpy(want, bg, (size_t)PW * PH * 3);
+        trvm_render_widgets(rb, &snap, want);
+        /* ...against the frame as the daemon draws it. */
+        trvm_render_frame(ra, &snap, got);
+        same = memcmp(want, got, (size_t)PW * PH * 3) == 0;
+    }
+    CHECK(same, "baked widgets: frames equal every widget painted in "
+                "theme order");
+out:
+    trvm_render_close(r0);
+    trvm_render_close(ra);
+    trvm_render_close(rb);
+    trvm_theme_free(th0);
+    trvm_theme_free(tha);
+    trvm_theme_free(thb);
+    free(src);
+    free(bg);
+    free(want);
+    free(got);
+}
+
 /* ------------------------------------------------------------------ */
 /* Widget overlay (video fast path) == painting widgets over the frame  */
 /* ------------------------------------------------------------------ */
@@ -3255,6 +3357,7 @@ int main(void)
     test_diskstats_whole_disks();
     test_netdev_physical_only();
     test_render_image_background();
+    test_render_baked_widgets();
     test_overlay_matches_direct_render();
     test_splice();
     test_splice_bitstream();
