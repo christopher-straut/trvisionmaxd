@@ -2391,6 +2391,106 @@ static double now_ms(void)
     return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
 }
 
+/* An overlay that is updated from one snapshot to the next must come out
+ * the same as an overlay built from nothing for the same snapshot: the
+ * update carries over every part that did not change, and that shortcut
+ * must not show. Checked on both paths, the pixel blend and the splice. */
+static void test_overlay_incremental(void)
+{
+    static const char *txt =
+        "background = video /nonexistent.mp4\n[widgets]\n"
+        "band  = type=rect x=0 y=0 w=100 h=6 fill=#102030\n"
+        "title = type=text x=0 y=0 w=100 h=6 text=\"Steady label\"\n"
+        "glass = type=rect x=3 y=44 w=94 h=14 fill=#101830 opacity=55\n"
+        "load  = type=text x=5 y=46 w=90 h=10 field=cpu.percent "
+        "format=%.0f fg=#ffee00\n"
+        "bar   = type=bar x=5 y=60 w=90 h=6 field=cpu.percent overlay=yes\n"
+        "mem   = type=text x=10 y=85 w=80 h=10 field=mem.percent "
+        "format=%.1f\n";
+    /* Each step changes something else: a bar and a number, a longer
+     * number (more blocks under text), nothing visible (only seq), a
+     * widget that goes away (its field has no value), and back. */
+    static const struct { int have_cpu; double cpu; int have_mem; double mem;
+                          const char *what; } steps[] = {
+        { 1,  7.0, 1, 41.5, "first build" },
+        { 1, 61.0, 1, 41.5, "a bar and a number change" },
+        { 1, 100.0, 1, 41.5, "a number gets wider" },
+        { 1, 100.0, 1, 41.5, "nothing visible changes" },
+        { 1, 100.0, 0, 0.0, "a widget goes away" },
+        { 0,  0.0, 0, 0.0, "every field goes away" },
+        { 1, 33.0, 1, 99.9, "the widgets come back" },
+    };
+    const size_t n = (size_t)TRVM_WIRE_W * TRVM_WIRE_H * 3;
+    uint8_t *portrait = malloc((size_t)PW * PH * 3);
+    uint8_t *wa = malloc(n), *wb = malloc(n);
+    uint8_t *jpeg = NULL;
+    size_t jlen = 0;
+    struct trvm_theme *th = NULL, *th2 = NULL;
+    struct trvm_render *kept = NULL;
+    if (!portrait || !wa || !wb) {
+        g_failures++;
+        goto out;
+    }
+    for (int y = 0; y < PH; y++)
+        for (int x = 0; x < PW; x++)
+            px_put(portrait, PW, x, y, (uint8_t)(x / 2 + (y & 15) * 4),
+                   (uint8_t)(y * 255 / PH), (uint8_t)((x * y) >> 6));
+    if (trvm_jpeg_encode_video_frame(portrait, &jpeg, &jlen) != 0 ||
+        open_overlay_theme("theme-incr", txt, &th, &kept) != 0) {
+        CHECK(0, "overlay update: fixture builds");
+        goto out;
+    }
+    for (size_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
+        struct trvm_snap snap;
+        memset(&snap, 0, sizeof snap);
+        snap.seq = (unsigned long)i + 1;
+        snap.have_cpu_pct = steps[i].have_cpu;
+        snap.cpu_pct = steps[i].cpu;
+        snap.have_mem_pct = steps[i].have_mem;
+        snap.mem_pct = steps[i].mem;
+
+        struct trvm_render *fresh = NULL;
+        int ok = open_overlay_theme("theme-incr2", txt, &th2, &fresh) == 0 &&
+                 trvm_render_update_overlay(kept, &snap) == 0 &&
+                 trvm_render_update_overlay(fresh, &snap) == 0;
+        if (ok) {
+            /* Pixel path: the same picture under both overlays. */
+            for (size_t k = 0; k < n; k++)
+                wa[k] = wb[k] = (uint8_t)(k * 31 + (k >> 7));
+            trvm_render_apply_overlay(kept, wa);
+            trvm_render_apply_overlay(fresh, wb);
+            ok = memcmp(wa, wb, n) == 0;
+        }
+        if (ok) {
+            /* Splice path: the same frame through both plans. */
+            uint8_t *ja = NULL, *jb = NULL;
+            size_t la = 0, lb = 0;
+            const struct trvm_splice_plan *pa = trvm_render_splice_plan(kept);
+            const struct trvm_splice_plan *pb = trvm_render_splice_plan(fresh);
+            ok = pa && pb &&
+                 trvm_jpeg_splice(jpeg, jlen, pa, &ja, &la) == 0 &&
+                 trvm_jpeg_splice(jpeg, jlen, pb, &jb, &lb) == 0 &&
+                 la == lb && memcmp(ja, jb, la) == 0;
+            free(ja);
+            free(jb);
+        }
+        char msg[96];
+        snprintf(msg, sizeof msg, "overlay update: %s, same as built fresh",
+                 steps[i].what);
+        CHECK(ok, msg);
+        trvm_render_close(fresh);
+        trvm_theme_free(th2);
+        th2 = NULL;
+    }
+out:
+    trvm_render_close(kept);
+    trvm_theme_free(th);
+    free(jpeg);
+    free(portrait);
+    free(wa);
+    free(wb);
+}
+
 static void test_splice_bitstream(void)
 {
     const size_t n = (size_t)TRVM_WIRE_W * TRVM_WIRE_H * 3;
@@ -2982,6 +3082,7 @@ int main(void)
     test_overlay_matches_direct_render();
     test_splice();
     test_splice_bitstream();
+    test_overlay_incremental();
     test_fractional_boxes();
     test_font_find();
     test_video_cache_limit();

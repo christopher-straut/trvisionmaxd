@@ -711,8 +711,10 @@ struct sp_mcu {
 };
 
 struct trvm_splice_plan {
-    struct sp_mcu *mcus;       /* dirty MCUs in raster order */
+    struct sp_mcu *mcus;       /* the MCUs under widgets, in raster order */
     size_t n;
+    /* 1 for each MCU the plan holds, in raster order. */
+    uint8_t touched[TRVM_WIRE_MCU_ROWS * TRVM_WIRE_MCU_COLS];
 };
 
 void trvm_splice_plan_free(struct trvm_splice_plan *p)
@@ -805,42 +807,80 @@ static void plan_mcu(struct sp_mcu *m, const uint8_t *base,
     }
 }
 
-int trvm_splice_plan_build(const uint8_t *base, const uint8_t *keep,
-                           struct trvm_splice_plan **io)
+int trvm_splice_plan_update(const uint8_t *base, const uint8_t *keep,
+                            const uint8_t *changed,
+                            struct trvm_splice_plan **io)
 {
+    enum { N = TRVM_WIRE_MCU_ROWS * TRVM_WIRE_MCU_COLS };
     struct trvm_splice_plan *p = *io;
     if (!p) {
-        p = calloc(1, sizeof *p);
+        p = calloc(1, sizeof *p);     /* an empty plan: no MCU touched */
         if (!p)
             return -1;
         *io = p;
     }
-    /* Find the dirty MCUs once, then size the array exactly (the array can be a
-     * few MB when widgets cover most of the screen). */
-    static uint8_t dirty[TRVM_WIRE_MCU_ROWS * TRVM_WIRE_MCU_COLS];
+    /* Which MCUs hold widget pixels now. An MCU whose overlay pixels did
+     * not change is touched exactly if the plan already holds that MCU. */
+    uint8_t now[N];
     size_t n = 0;
-    for (int mr = 0; mr < TRVM_WIRE_MCU_ROWS; mr++)
-        for (int mc = 0; mc < TRVM_WIRE_MCU_COLS; mc++) {
-            const int d = mcu_touched(base, keep, mr, mc);
-            dirty[mr * TRVM_WIRE_MCU_COLS + mc] = (uint8_t)d;
-            n += (size_t)d;
+    int same_set = 1;
+    for (int i = 0; i < N; i++) {
+        const int d = (changed && !changed[i])
+            ? p->touched[i]
+            : mcu_touched(base, keep, i / TRVM_WIRE_MCU_COLS,
+                          i % TRVM_WIRE_MCU_COLS);
+        now[i] = (uint8_t)d;
+        n += (size_t)d;
+        same_set &= (d == p->touched[i]);
+    }
+
+    /* The usual update: the same MCUs as before (a digit changed, a bar
+     * moved). Digest the changed ones again where they are. */
+    if (changed && same_set) {
+        size_t k = 0;
+        for (int i = 0; i < N; i++) {
+            if (!now[i])
+                continue;
+            if (changed[i])
+                plan_mcu(&p->mcus[k], base, keep);
+            k++;
         }
+        return 0;
+    }
+
+    /* The set of MCUs changed (or the whole plan is asked for): build a
+     * new array of the exact size (the array can be a few MB when widgets
+     * cover most of the screen), taking over the digest of every MCU that
+     * did not change. `old` walks the old array, which is in the same
+     * raster order. */
     struct sp_mcu *mcus = n ? malloc(n * sizeof *mcus) : NULL;
     if (n && !mcus)
         return -1;
-    size_t k = 0;
-    for (int mr = 0; mr < TRVM_WIRE_MCU_ROWS; mr++)
-        for (int mc = 0; mc < TRVM_WIRE_MCU_COLS; mc++)
-            if (dirty[mr * TRVM_WIRE_MCU_COLS + mc]) {
-                mcus[k].mr = mr;
-                mcus[k].mc = mc;
+    size_t k = 0, old = 0;
+    for (int i = 0; i < N; i++) {
+        if (now[i]) {
+            if (changed && !changed[i]) {
+                mcus[k] = p->mcus[old];
+            } else {
+                mcus[k].mr = i / TRVM_WIRE_MCU_COLS;
+                mcus[k].mc = i % TRVM_WIRE_MCU_COLS;
                 plan_mcu(&mcus[k], base, keep);
-                k++;
             }
+            k++;
+        }
+        old += p->touched[i];
+    }
     free(p->mcus);
     p->mcus = mcus;
     p->n = n;
+    memcpy(p->touched, now, sizeof now);
     return 0;
+}
+
+int trvm_splice_plan_build(const uint8_t *base, const uint8_t *keep,
+                           struct trvm_splice_plan **io)
+{
+    return trvm_splice_plan_update(base, keep, NULL, io);
 }
 
 /* ------------------------------------------------------------------ */

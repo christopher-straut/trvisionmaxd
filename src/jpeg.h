@@ -76,6 +76,16 @@ int trvm_jpeg_decode_wire(const uint8_t *jpeg, size_t jpeg_len, uint8_t *wire);
  * block a widget covers opaquely). The function replaces the plan in *io
  * (allocating the plan on first use). Returns 0, -1 on OOM.
  *
+ * trvm_splice_plan_update does the same for an overlay that changed only
+ * in places. `changed` has one byte per MCU in raster order
+ * (TRVM_WIRE_MCU_ROWS x TRVM_WIRE_MCU_COLS): 1 where any overlay pixel of
+ * that MCU differs from the overlay the plan in *io was last built or
+ * updated from. Only those MCUs are digested again, so the result is the
+ * plan trvm_splice_plan_build would give, for less work. A NULL *io
+ * counts as the plan of an empty overlay (base 0 and keep 255 everywhere).
+ * A NULL `changed` rebuilds everything. On -1 the plan in *io no longer
+ * matches the overlay and must be rebuilt in full.
+ *
  * trvm_jpeg_splice applies a plan to a 4:2:0 wire JPEG without
  * re-encoding the frame: the DCT coefficients are read losslessly, only
  * the blocks under widgets are rewritten (requantized with the frame's own
@@ -85,6 +95,9 @@ int trvm_jpeg_decode_wire(const uint8_t *jpeg, size_t jpeg_len, uint8_t *wire);
  * libjpeg fails (*out is NULL; use the pixel path instead).
  */
 struct trvm_splice_plan;
+int  trvm_splice_plan_update(const uint8_t *base, const uint8_t *keep,
+                             const uint8_t *changed,
+                             struct trvm_splice_plan **io);
 int  trvm_splice_plan_build(const uint8_t *base, const uint8_t *keep,
                             struct trvm_splice_plan **io);
 void trvm_splice_plan_free(struct trvm_splice_plan *plan);

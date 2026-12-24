@@ -157,15 +157,6 @@ struct graph_hist {
     unsigned long seq;           /* snapshot seq of the newest point */
 };
 
-/* A horizontal span [x0, x1) of wire row y that holds widget pixels. */
-struct ov_run {
-    uint16_t y, x0, x1;
-};
-
-/* Untouched gap (pixels) that still merges two runs on a row: short gaps
- * cost less to blend through than a separate run. */
-#define OV_RUN_MERGE_GAP 8
-
 struct trvm_render {
     const struct trvm_theme *theme; /* caller keeps valid until close()  */
     struct trvm_font        *font;
@@ -183,10 +174,12 @@ struct trvm_render {
                              * coverage (== the over-black render)        */
     uint8_t *ov_keep;       /* wire layout: per-channel background weight
                              * 0..255 (== white render - black render)    */
-    struct ov_run *ov_runs; /* wire-layout spans holding widget pixels   */
-    size_t   ov_nruns, ov_cap;
-    /* The overlay digested for the coefficient splice (jpeg.h); NULL or
-     * stale (ov_plan_ok 0) if the plan couldn't be built. */
+    /* 1 for each portrait row (a wire column) where ov_base / ov_keep
+     * hold widget pixels. Every other row is base 0, keep 255. */
+    uint8_t  ov_row_used[TRVM_PORTRAIT_H];
+    /* The overlay digested for the coefficient splice (jpeg.h). The plan
+     * matches ov_base / ov_keep while ov_plan_ok is 1 (a NULL plan then
+     * means an overlay without widget pixels). */
     struct trvm_splice_plan *ov_plan;
     int      ov_plan_ok;
     int      ov_valid;      /* ov_* describe ov_snap                      */
@@ -331,7 +324,6 @@ void trvm_render_close(struct trvm_render *r)
     free(r->ov_white);
     free(r->ov_base);
     free(r->ov_keep);
-    free(r->ov_runs);
     trvm_splice_plan_free(r->ov_plan);
     free(r);
 }
@@ -972,20 +964,21 @@ int trvm_render_frame(struct trvm_render *r, struct trvm_snap *snap,
  * So the overlay is rebuilt only when the data changes (at most twice a second,
  * with each sample). jpeg.c turns the overlay into a splice plan for the
  * compressed frames; the per-pixel blend below is the fallback.
+ *
+ * A rebuild paints the widgets afresh but then carries over everything
+ * that came out the same as last time. Most of the screen holds no
+ * widget, and of the widgets most look the same from one sample to the
+ * next (a label, a panel, a number that held still). So the rotation into
+ * wire layout skips each portrait row that is empty now and was empty
+ * before, and notes which MCUs (the 16x16 pixel squares a JPEG is made
+ * of) got a different pixel. Only those MCUs are digested again for the
+ * splice plan.
  */
-static int ov_push_run(struct trvm_render *r, int y, int x0, int x1)
+
+/* Is every byte of the n-byte row equal to v? */
+static int row_is(const uint8_t *row, size_t n, uint8_t v)
 {
-    if (r->ov_nruns == r->ov_cap) {
-        size_t ncap = r->ov_cap ? r->ov_cap * 2 : 1024;
-        struct ov_run *n = realloc(r->ov_runs, ncap * sizeof *n);
-        if (!n)
-            return -1;
-        r->ov_runs = n;
-        r->ov_cap = ncap;
-    }
-    r->ov_runs[r->ov_nruns++] = (struct ov_run){ (uint16_t)y, (uint16_t)x0,
-                                                 (uint16_t)x1 };
-    return 0;
+    return row[0] == v && memcmp(row, row + 1, n - 1) == 0;
 }
 
 int trvm_render_update_overlay(struct trvm_render *r,
@@ -1007,6 +1000,12 @@ int trvm_render_update_overlay(struct trvm_render *r,
             r->ov_black = r->ov_white = r->ov_base = r->ov_keep = NULL;
             return TRVM_ERR_NO_MEM;
         }
+        /* Start from the overlay of a theme without widgets, which the
+         * first rebuild then changes like any later one. */
+        memset(r->ov_base, 0x00, wlen);
+        memset(r->ov_keep, 0xFF, wlen);
+        memset(r->ov_row_used, 0, sizeof r->ov_row_used);
+        r->ov_plan_ok = 1;   /* no plan yet, and nothing to plan */
     }
 
     /* The paint code takes a mutable snap, but never modifies the snap. */
@@ -1017,45 +1016,52 @@ int trvm_render_update_overlay(struct trvm_render *r,
     trvm_render_widgets(r, &s, r->ov_white);
 
     /* Rotate into wire layout, where wire (row y, col x) is portrait
-     * (row 853 - x, col y), and record the runs of widget pixels. */
-    r->ov_nruns = 0;
+     * (row 853 - x, col y). One portrait row at a time, which is one wire
+     * column: a row with no widget pixel, now or last time, is already
+     * base 0 / keep 255 in the wire images and is skipped whole. */
     r->ov_valid = 0;
+    static uint8_t changed[TRVM_WIRE_MCU_ROWS * TRVM_WIRE_MCU_COLS];
+    memset(changed, 0, sizeof changed);
+    int any_changed = 0;
     const size_t pstride = (size_t)TRVM_PORTRAIT_W * 3;
-    for (int y = 0; y < TRVM_WIRE_H; y++) {
-        uint8_t *base = r->ov_base + (size_t)y * TRVM_WIRE_W * 3;
-        uint8_t *keep = r->ov_keep + (size_t)y * TRVM_WIRE_W * 3;
-        int run_x0 = -1, last_touched = -1;
-        for (int x = 0; x < TRVM_WIRE_W; x++) {
-            const size_t po = (size_t)(TRVM_PORTRAIT_H - 1 - x) * pstride +
-                              (size_t)y * 3;
-            int touched = 0;
+    const size_t wstride = (size_t)TRVM_WIRE_W * 3;
+    for (int x = 0; x < TRVM_WIRE_W; x++) {
+        const int py = TRVM_PORTRAIT_H - 1 - x;
+        const uint8_t *b = r->ov_black + (size_t)py * pstride;
+        const uint8_t *w = r->ov_white + (size_t)py * pstride;
+        const int used = !(row_is(b, pstride, 0x00) &&
+                           row_is(w, pstride, 0xFF));
+        if (!used && !r->ov_row_used[py])
+            continue;
+        r->ov_row_used[py] = (uint8_t)used;
+        uint8_t *base = r->ov_base + (size_t)x * 3;
+        uint8_t *keep = r->ov_keep + (size_t)x * 3;
+        uint8_t *mcu_changed = changed + x / 16;
+        for (int y = 0; y < TRVM_WIRE_H; y++, b += 3, w += 3,
+                                         base += wstride, keep += wstride) {
+            unsigned diff = 0;
             for (int c = 0; c < 3; c++) {
-                const uint8_t b = r->ov_black[po + c];
-                const uint8_t w = r->ov_white[po + c];
-                base[x * 3 + c] = b;
-                keep[x * 3 + c] = (uint8_t)(w > b ? w - b : 0);
-                touched |= (b != 0) | (w != 255);
+                const uint8_t nb = b[c];
+                const uint8_t nk = (uint8_t)(w[c] > nb ? w[c] - nb : 0);
+                diff |= (unsigned)(base[c] ^ nb) | (unsigned)(keep[c] ^ nk);
+                base[c] = nb;
+                keep[c] = nk;
             }
-            if (!touched)
-                continue;
-            if (run_x0 >= 0 && x - last_touched > OV_RUN_MERGE_GAP) {
-                if (ov_push_run(r, y, run_x0, last_touched + 1) != 0)
-                    return TRVM_ERR_NO_MEM;
-                run_x0 = -1;
+            if (diff) {
+                mcu_changed[(y / 16) * TRVM_WIRE_MCU_COLS] = 1;
+                any_changed = 1;
             }
-            if (run_x0 < 0)
-                run_x0 = x;
-            last_touched = x;
         }
-        if (run_x0 >= 0 &&
-            ov_push_run(r, y, run_x0, last_touched + 1) != 0)
-            return TRVM_ERR_NO_MEM;
     }
 
-    /* Digest the overlay for the coefficient splice. If that fails (OOM) the
+    /* Digest the changed MCUs for the coefficient splice (all of them if
+     * the plan was lost to an earlier failure). If that fails (OOM) the
      * daemon just uses the pixel path (apply_overlay) for these frames. */
-    r->ov_plan_ok = trvm_splice_plan_build(r->ov_base, r->ov_keep,
-                                           &r->ov_plan) == 0;
+    if (any_changed || !r->ov_plan_ok || !r->ov_plan)
+        r->ov_plan_ok = trvm_splice_plan_update(
+                            r->ov_base, r->ov_keep,
+                            r->ov_plan_ok ? changed : NULL,
+                            &r->ov_plan) == 0;
 
     r->ov_snap = *snap;
     r->ov_valid = 1;
@@ -1066,15 +1072,25 @@ void trvm_render_apply_overlay(const struct trvm_render *r, uint8_t *wire)
 {
     if (!r->ov_valid)
         return;
-    for (size_t k = 0; k < r->ov_nruns; k++) {
-        const struct ov_run *run = &r->ov_runs[k];
-        const size_t o = ((size_t)run->y * TRVM_WIRE_W + run->x0) * 3;
-        const size_t n = (size_t)(run->x1 - run->x0) * 3;
-        uint8_t *p = wire + o;
-        const uint8_t *base = r->ov_base + o;
-        const uint8_t *keep = r->ov_keep + o;
-        for (size_t i = 0; i < n; i++)
-            p[i] = (uint8_t)(base[i] + (keep[i] * p[i] + 127) / 255);
+    /* Blend each band of wire columns that holds widget pixels, on every
+     * row. A pixel inside a band that no widget covers has base 0 and
+     * keep 255, and the blend leaves that pixel as the pixel was. */
+    for (int x0 = 0; x0 < TRVM_WIRE_W; x0++) {
+        if (!r->ov_row_used[TRVM_PORTRAIT_H - 1 - x0])
+            continue;
+        int x1 = x0 + 1;
+        while (x1 < TRVM_WIRE_W && r->ov_row_used[TRVM_PORTRAIT_H - 1 - x1])
+            x1++;
+        for (int y = 0; y < TRVM_WIRE_H; y++) {
+            const size_t o = ((size_t)y * TRVM_WIRE_W + x0) * 3;
+            const size_t n = (size_t)(x1 - x0) * 3;
+            uint8_t *p = wire + o;
+            const uint8_t *base = r->ov_base + o;
+            const uint8_t *keep = r->ov_keep + o;
+            for (size_t i = 0; i < n; i++)
+                p[i] = (uint8_t)(base[i] + (keep[i] * p[i] + 127) / 255);
+        }
+        x0 = x1;
     }
 }
 
