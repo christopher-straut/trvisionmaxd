@@ -7,6 +7,9 @@ computer: CPU, memory, and GPU load, temperatures, and disk and network
 speeds. Each theme picks which readings to show on top of a colored
 background, a picture, or a looping video.
 
+Thermalright's own program for the screen, TRCC, only runs on Windows.
+trvisionmaxd does the same job on Linux for this one cooler.
+
 **trvisionmaxd is an independent project. It is not affiliated with,
 endorsed by, or supported by Thermalright. Product names and trademarks
 belong to their owners, and this project uses those names only to
@@ -41,6 +44,14 @@ While this code could be extended to support other coolers and displays, I
 don't have any others on hand to try out. The code is released under the
 MIT license, so feel free to fork it and have fun making it work with other
 hardware.
+
+## Other Thermalright coolers
+
+trvisionmaxd supports one cooler. For other Thermalright screens on
+Linux, try
+[thermalright-trcc-linux](https://github.com/Lexonight1/thermalright-trcc-linux)
+or
+[linux-thermalright-lcd-control](https://github.com/rejeb/linux-thermalright-lcd-control).
 
 ## Contributing
 
