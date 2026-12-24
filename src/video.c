@@ -18,11 +18,16 @@
  * 480:854 shape, scaled, and JPEG-encoded
  * straight into the 854x480 wire layout.
  *
- * Pacing: each frame waits for its slot on the monotonic clock, where a
- * slot is the clip's length divided by the number of cached frames, so
- * the clip always plays at 1x speed and a lower fps only means fewer
- * frames. After a hiccup, the schedule restarts from now instead of
- * rushing through the missed slots.
+ * Pacing: each cached frame stays on screen for as long as the clip shows
+ * that frame, which is the time from the frame's own timestamp to the next
+ * cached frame's timestamp. The clip therefore plays at 1x speed whatever
+ * its frame rate does (a held frame stays held), and a lower fps only
+ * means fewer frames. Frames wait for their time on the monotonic clock.
+ * After a hiccup, the schedule restarts from now instead of rushing
+ * through the missed frames. A frame that stays up for longer than
+ * TRVM_VIDEO_RESEND_NS is handed out again meanwhile, so the screen keeps
+ * getting pictures (the screen shows its logo otherwise) and the widgets
+ * over the video keep changing.
  *
  * A clip whose cache would pass trvm_video_cache_limit() fails to open,
  * and the daemon falls back to the theme's background color.
@@ -78,6 +83,7 @@
 struct trvm_video_frame {
     uint8_t *jpeg;     /* wire JPEG payload (see ctx->packed)  */
     size_t    len;     /* bytes in jpeg                        */
+    long long dur_ns;  /* how long the frame stays on screen   */
 };
 
 struct trvm_video_ctx {
@@ -96,6 +102,8 @@ struct trvm_video_ctx {
     size_t          n_frames;  /* frames in the cache            */
     size_t          cap_frames;/* allocated slots                */
     size_t          cursor;    /* next frame to present          */
+    size_t          shown;     /* the frame on screen now        */
+    int             have_shown;/* a frame has been presented     */
     size_t          cache_bytes; /* sum of cached JPEG sizes     */
     size_t          cache_limit; /* trvm_video_cache_limit() at open */
     int             draining;  /* EOF reached; decoder being flushed */
@@ -114,6 +122,8 @@ struct trvm_video_ctx {
     double          next_s;    /* where the next frame belongs if that frame
                                 * carries no timestamp: the end of the frame
                                 * before. NAN when unknown (after a seek) */
+    int             trust_end; /* the clip's length came from the video
+                                * stream itself, not from the container */
 };
 
 /*
@@ -492,6 +502,20 @@ static long long s_to_tb(const struct trvm_video_ctx *v, double s)
     return (long long)(s / av_q2d(tb));
 }
 
+/* Seconds -> the nanoseconds a cached frame stays on screen. A length
+ * that isn't a positive number (timestamps that stand still or run
+ * backwards) becomes one frame at the clip's own rate. At least 1 ms, so
+ * playback never spins, and at most a day. */
+static long long screen_time_ns(const struct trvm_video_ctx *v, double s)
+{
+    if (!(s > 0.0))
+        s = v->frame_s;
+    if (s > 86400.0)
+        s = 86400.0;
+    const long long ns = (long long)(s * 1e9);
+    return ns < 1000000LL ? 1000000LL : ns;
+}
+
 /*
  * Decode the frames whose timestamp falls in [start_s, end_s) and cache
  * the ones to keep. The seek lands at or before start_s, so frames before
@@ -501,6 +525,11 @@ static long long s_to_tb(const struct trvm_video_ctx *v, double s)
  * `keep` equal time slots, and the first frame in each slot is kept; a
  * frame that follows empty slots stands in for them. *dropped counts the
  * frames thinned out this way.
+ *
+ * Each kept frame's time on screen runs from its own timestamp (when
+ * thinning, from the start of its slot) to the next kept frame's. The
+ * first kept frame starts at start_s and the last one ends where the
+ * segment ends, so the segment plays for its own length.
  *
  * Returns 0 if any frame was cached, 1 if none was (an empty segment, or
  * already at the end of the file), or a negative decode error.
@@ -518,6 +547,9 @@ static int cache_segment(struct trvm_video_ctx *v,
     const double cellw = (keep > 0) ? (end_s - start_s) / (double)keep
                                      : 1.0;
     size_t cell = 0; /* cells 0..cell-1 already have a representative */
+    double shown_from = start_s; /* when the last kept frame went on screen */
+    double seen_end = start_s;   /* where the last decoded frame ends */
+    int cut = 0;                 /* stopped at end_s, not at the end of the file */
     for (;;) {
         if (v->abort_flag && *v->abort_flag) {
             if (err)
@@ -563,10 +595,14 @@ static int cache_segment(struct trvm_video_ctx *v,
              * its own pixel buffers until the next decode
              * reuses the frame). */
             av_frame_unref(v->frame);
-            if (pts_s >= end_s)
+            if (pts_s >= end_s) {
+                cut = 1;
                 break; /* segment done */
+            }
             continue; /* seek landed early; keep decoding */
         }
+        seen_end = pts_s + len_s;
+        double at_s = pts_s; /* when this frame goes on screen */
         if (keep > 0) {
             /* Even time cells: this frame represents the cell
              * the frame falls in; a frame in an already-represented
@@ -582,6 +618,9 @@ static int cache_segment(struct trvm_video_ctx *v,
                 continue;
             }
             cell = c + 1;
+            /* A thinned frame goes on screen when its slot starts, so
+             * the kept frames come at an even pace. */
+            at_s = start_s + (double)c * cellw;
         }
         int rc = build_frame_from(v, v->frame); /* consumes the frame */
         if (rc != 0) {
@@ -590,9 +629,31 @@ static int cache_segment(struct trvm_video_ctx *v,
                          "(see messages above)");
             return TRVM_ERR_VIDEO;
         }
+        /* The frame before this one stays up until this one's time. */
+        if (*stored > 0) {
+            v->cache[v->n_frames - 2].dur_ns =
+                screen_time_ns(v, at_s - shown_from);
+            shown_from = at_s;
+        }
         (*stored)++;
-        if (keep > 0 && cell >= keep)
+        if (keep > 0 && cell >= keep) {
+            cut = 1;
             break; /* the last cell is represented; stop */
+        }
+    }
+    if (*stored > 0) {
+        /* The last kept frame stays up until the segment ends. A segment
+         * that stopped at end_s ends there. One that ran to the end of
+         * the file ends there too if the video stream itself gave the
+         * clip's length. A length taken from the container can include
+         * sound that runs on after the last picture, so in that case
+         * (and when no length is known) the segment ends where the last
+         * decoded frame does. */
+        double fin = end_s;
+        if (!cut && !(v->trust_end && isfinite(end_s)) && seen_end < end_s)
+            fin = seen_end;
+        v->cache[v->n_frames - 1].dur_ns =
+            screen_time_ns(v, fin - shown_from);
     }
     return *stored > 0 ? 0 : 1;
 }
@@ -805,7 +866,6 @@ int trvm_video_open(const char *path,
     ctx->abort_flag = abort_flag;
     ctx->progress = progress;
     ctx->progress_user = progress_user;
-    v->period_ns = 1000000000LL / TRVM_VIDEO_MAX_FPS; /* 60 fps default */
     v->deadline_ns = trvm_now_ns();                  /* first pump immediate */
 
     ctx->pkt = av_packet_alloc();
@@ -912,6 +972,7 @@ int trvm_video_open(const char *path,
     double dur_s = 0.0;
     if (vst->duration > 0 && vst->time_base.den != 0)
         dur_s = (double)vst->duration * av_q2d(vst->time_base);
+    ctx->trust_end = dur_s > 0.0;
     if (dur_s <= 0.0 && ctx->fmt->duration > 0)
         dur_s = (double)ctx->fmt->duration / AV_TIME_BASE;
 
@@ -943,8 +1004,7 @@ int trvm_video_open(const char *path,
     /* Thin only when presenting below the clip's own rate. At the clip's
      * rate every frame is kept: slot-based thinning there would drop a
      * frame whenever two timestamps jitter into one slot, a periodic
-     * stutter. Segments of unknown length keep every frame too, paced at
-     * 1/pres_fps. */
+     * stutter. Segments of unknown length keep every frame too. */
     size_t total_quota = 0;
     double total_dur = 0.0;
     for (int i = 0; i < n; i++)
@@ -1018,21 +1078,8 @@ int trvm_video_open(const char *path,
     malloc_trim(0);
 #endif
 
-    /* Pacing: the loop must take total_dur seconds to walk all cached
-     * frames, so the clip plays at exactly 1x speed at any fps (the
-     * fps only thins the cache). With an
-     * unbounded segment the duration is unknown: pace at 1/pres_fps
-     * (the clip then plays at the presentation rate). */
-    if (ctx->n_frames > 0) {
-        double per = (total_dur > 0.0)
-                        ? total_dur / (double)ctx->n_frames
-                        : 1.0 / pres_fps;
-        if (per <= 0.0)
-                per = 1.0 / pres_fps;
-        v->period_ns = (long long)(per * 1000000000.0);
-        if (v->period_ns < 1000000LL) /* 1 ms floor: never spin */
-                v->period_ns = 1000000LL;
-    }
+    /* Pacing needs nothing more here: cache_segment gave every cached
+     * frame its own time on screen (see step_cursor). */
 
     *out = v;
     return 0;
@@ -1050,6 +1097,18 @@ void trvm_video_close(struct trvm_video *v)
     free(v);
 }
 
+size_t trvm_video_frame_count(const struct trvm_video *v)
+{
+    const struct trvm_video_ctx *ctx = v ? v->ctx : NULL;
+    return ctx ? ctx->n_frames : 0;
+}
+
+long long trvm_video_frame_ns(const struct trvm_video *v, size_t i)
+{
+    const struct trvm_video_ctx *ctx = v ? v->ctx : NULL;
+    return (ctx && i < ctx->n_frames) ? ctx->cache[i].dur_ns : 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* Steady-state presentation                                           */
 /* ------------------------------------------------------------------ */
@@ -1058,7 +1117,10 @@ void trvm_video_close(struct trvm_video *v)
  * Sleep until the next frame's deadline and move the cursor on, wrapping
  * to frame 0 at the end. If the deadline has already passed (a hiccup),
  * restart the schedule from now rather than rushing through the missed
- * slots. Returns the index of the frame to show, or -1 on failure.
+ * frames. If the deadline is more than TRVM_VIDEO_RESEND_NS away (a slow
+ * clip, or a held frame), sleep only that long and hand out the frame on
+ * screen once more. Returns the index of the frame to show, or -1 on
+ * failure.
  */
 static int step_cursor(struct trvm_video *v)
 {
@@ -1068,29 +1130,40 @@ static int step_cursor(struct trvm_video *v)
         return -1;
 
     long long now = trvm_now_ns();
+    /* The first frame goes out at once, however long ago the clip was
+     * opened, and the schedule starts from that moment. */
+    if (!ctx->have_shown)
+        v->deadline_ns = now;
     if (v->deadline_ns > now) {
-        /* Sleep for the *remaining* period as a relative delay.
+        /* Sleep for the *remaining* time as a relative delay.
          * Using nanosleep() would interpret the deadline against
          * CLOCK_REALTIME while deadline_ns is a CLOCK_MONOTONIC
          * value, so we must sleep for (deadline - now)
          * nanoseconds on the monotonic clock instead. */
         long long rem = v->deadline_ns - now;
+        const int resend = rem > TRVM_VIDEO_RESEND_NS;
+        if (resend)
+            rem = TRVM_VIDEO_RESEND_NS;
         struct timespec req;
         req.tv_sec  = rem / 1000000000LL;
         req.tv_nsec = rem % 1000000000LL;
         int rc = clock_nanosleep(CLOCK_MONOTONIC, 0, &req, NULL);
         if (rc != 0 && rc != EINTR)
             return -1;
+        if (resend)
+            return (int)ctx->shown;
         now = trvm_now_ns();
     }
-    v->deadline_ns += v->period_ns;
-    if (v->deadline_ns < now)
-        v->deadline_ns = now;
 
     size_t idx = ctx->cursor;
+    v->deadline_ns += ctx->cache[idx].dur_ns;
+    if (v->deadline_ns < now)
+        v->deadline_ns = now;
     /* The cache holds exactly the presented frames in playback order,
      * so the cursor advances one and wraps on the cache length. */
     ctx->cursor = (ctx->cursor + 1) % ctx->n_frames;
+    ctx->shown = idx;
+    ctx->have_shown = 1;
     return (int)idx;
 }
 

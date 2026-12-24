@@ -18,7 +18,11 @@
 #include <limits.h>
 #include <math.h>
 
+#include <time.h>
+
 #include <jpeglib.h>
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
 
 #include "frame.h"
 #include "jpeg.h"
@@ -1359,6 +1363,28 @@ static void test_theme_clip_bad(void)
     }
 }
 
+/* `fps =` takes a number from 1 to 100. */
+static void test_theme_fps_range(void)
+{
+    static const struct { const char *fps; int ok; } cases[] = {
+        { "1", 1 }, { "20", 1 }, { "29.97", 1 }, { "100", 1 },
+        { "0.3", 0 }, { "0.99", 0 }, { "0", 0 }, { "-5", 0 },
+        { "101", 0 }, { "nan", 0 }, { "inf", 0 }, { "20x", 0 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char dir[PATH_MAX], txt[160], msg[96], err[192];
+        snprintf(dir, sizeof dir, "%s/theme-fps%zu", tmp_root(), i);
+        snprintf(txt, sizeof txt, "background = video /tmp/m.mkv\n"
+                 "fps = %s\n[widgets]\n", cases[i].fps);
+        if (write_theme(dir, txt) != 0) { g_failures++; return; }
+        struct trvm_theme *th = NULL;
+        int rc = trvm_theme_load(dir, &th, err, sizeof err);
+        snprintf(msg, sizeof msg, "theme: fps = %s %s", cases[i].fps,
+                 cases[i].ok ? "loads" : "is rejected");
+        CHECK(cases[i].ok ? rc == 0 : rc == TRVM_ERR_THEME_STRUCTURE, msg);
+        trvm_theme_free(th);
+    }
+}
 
 /* ------------------------------------------------------------------ */
 /* Format-string safety (format= reaches printf)                        */
@@ -1924,6 +1950,160 @@ static void test_video_rotation_tag(void)
             ok = 0;
         }
     CHECK(ok, "video: rotation angles map to 0, 90, 180 or -90");
+}
+
+/* Write a small MJPEG-in-Matroska clip (64x48, a different gray per
+ * frame) whose frame i has the timestamp pts_ms[i]. Returns 0, or -1 when
+ * this ffmpeg build can't write one (the caller then skips its checks). */
+static int write_test_clip(const char *path, const int *pts_ms, int n)
+{
+    const AVCodec *codec = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
+    AVFormatContext *oc = NULL;
+    AVCodecContext *enc = NULL;
+    AVFrame *fr = av_frame_alloc();
+    AVPacket *pkt = av_packet_alloc();
+    AVStream *st = NULL;
+    int ok = -1, header = 0;
+
+    if (!codec || !fr || !pkt ||
+        avformat_alloc_output_context2(&oc, NULL, "matroska", path) < 0 ||
+        !oc || !(st = avformat_new_stream(oc, NULL)) ||
+        !(enc = avcodec_alloc_context3(codec)))
+        goto done;
+    enc->width = 64;
+    enc->height = 48;
+    enc->pix_fmt = AV_PIX_FMT_YUVJ420P;
+    enc->time_base = (AVRational){ 1, 1000 };
+    if (oc->oformat->flags & AVFMT_GLOBALHEADER)
+        enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    if (avcodec_open2(enc, codec, NULL) < 0 ||
+        avcodec_parameters_from_context(st->codecpar, enc) < 0)
+        goto done;
+    st->time_base = enc->time_base;
+    st->avg_frame_rate = (AVRational){ 30, 1 };
+    if (avio_open(&oc->pb, path, AVIO_FLAG_WRITE) < 0 ||
+        avformat_write_header(oc, NULL) < 0)
+        goto done;
+    header = 1;
+    fr->format = enc->pix_fmt;
+    fr->width = enc->width;
+    fr->height = enc->height;
+    if (av_frame_get_buffer(fr, 0) < 0)
+        goto done;
+    for (int i = 0; i <= n; i++) {          /* i == n drains the encoder */
+        if (i < n) {
+            if (av_frame_make_writable(fr) < 0)
+                goto done;
+            memset(fr->data[0], 40 + i * 6, (size_t)fr->linesize[0] * 48);
+            memset(fr->data[1], 128, (size_t)fr->linesize[1] * 24);
+            memset(fr->data[2], 128, (size_t)fr->linesize[2] * 24);
+            fr->pts = pts_ms[i];
+        }
+        if (avcodec_send_frame(enc, i < n ? fr : NULL) < 0)
+            goto done;
+        while (avcodec_receive_packet(enc, pkt) == 0) {
+            av_packet_rescale_ts(pkt, enc->time_base, st->time_base);
+            pkt->stream_index = st->index;
+            if (av_interleaved_write_frame(oc, pkt) < 0)
+                goto done;
+        }
+    }
+    ok = 0;
+done:
+    if (header && av_write_trailer(oc) < 0)
+        ok = -1;
+    if (oc && oc->pb)
+        avio_closep(&oc->pb);
+    avformat_free_context(oc);
+    avcodec_free_context(&enc);
+    av_frame_free(&fr);
+    av_packet_free(&pkt);
+    return ok;
+}
+
+static double test_now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+/* Each cached frame stays on screen for as long as the clip shows the
+ * frame, and a frame held for long is handed out again meanwhile. */
+static void test_video_frame_times(void)
+{
+    char path[PATH_MAX], err[160];
+    const double ms = 1e6;   /* nanoseconds */
+
+    /* A clip with a changing frame rate: one frame held for 3 seconds,
+     * then five frames 1/30 s apart. Every frame once got the same share
+     * of the clip's length, so the held frame flashed by. */
+    static const int vfr[] = { 0, 3000, 3033, 3067, 3100, 3133 };
+    snprintf(path, sizeof path, "%s/vfr.mkv", tmp_root());
+    if (write_test_clip(path, vfr, 6) != 0) {
+        fprintf(stdout, "skip: this ffmpeg can't write the test clip\n");
+        return;
+    }
+    struct trvm_video *v = NULL;
+    int rc = trvm_video_open(path, NULL, NULL, 0, 0.0, NULL, NULL, NULL,
+                             &v, err, sizeof err);
+    CHECK(rc == 0 && trvm_video_frame_count(v) == 6,
+          "video: a clip with a changing frame rate opens, all 6 frames");
+    if (rc == 0) {
+        CHECK(fabs((double)trvm_video_frame_ns(v, 0) - 3000 * ms) < 2 * ms,
+              "video: the frame held for 3 s stays up for 3 s");
+        int ok = 1;
+        for (size_t i = 1; i < 5; i++)
+            if (fabs((double)trvm_video_frame_ns(v, i) - 33.5 * ms) > 2 * ms)
+                ok = 0;
+        CHECK(ok, "video: the frames 1/30 s apart stay up for 1/30 s");
+        CHECK(trvm_video_frame_ns(v, 5) >= 1 * ms &&
+              trvm_video_frame_ns(v, 5) <= 1000 * ms,
+              "video: the last frame gets a sane time");
+
+        /* The held frame is handed out again after half a second (the
+         * screen shows its logo if nothing arrives for a couple of
+         * seconds), not only once its 3 seconds are over. */
+        const uint8_t *j0 = NULL, *j1 = NULL;
+        size_t l0 = 0, l1 = 0;
+        int p0 = trvm_video_present_frame(v, NULL, &j0, &l0);
+        const double t0 = test_now_s();
+        int p1 = trvm_video_present_frame(v, NULL, &j1, &l1);
+        const double waited = test_now_s() - t0;
+        CHECK(p0 == 0 && p1 == 0 && j0 && j1 == j0 && l1 == l0,
+              "video: a held frame is handed out again");
+        CHECK(waited > 0.4 && waited < 2.0,
+              "video: the wait for a held frame is about half a second");
+    }
+    trvm_video_close(v);
+
+    /* A steady 30 fps clip thinned to fps = 10: about a third of the
+     * frames, each up for a tenth of a second, the clip's length in all. */
+    int cfr[30];
+    for (int i = 0; i < 30; i++)
+        cfr[i] = (i * 1000 + 15) / 30;
+    snprintf(path, sizeof path, "%s/cfr.mkv", tmp_root());
+    v = NULL;
+    if (write_test_clip(path, cfr, 30) != 0 ||
+        trvm_video_open(path, NULL, NULL, 0, 10.0, NULL, NULL, NULL,
+                        &v, err, sizeof err) != 0) {
+        CHECK(0, "video: the steady test clip opens");
+        return;
+    }
+    const size_t n = trvm_video_frame_count(v);
+    double total = 0.0;
+    int even = 1;
+    for (size_t i = 0; i < n; i++) {
+        const double d = (double)trvm_video_frame_ns(v, i);
+        total += d;
+        if (fabs(d - 100 * ms) > 6 * ms)
+            even = 0;
+    }
+    CHECK(n >= 9 && n <= 11, "video: fps = 10 keeps a third of 30 fps");
+    CHECK(even, "video: thinned frames each stay up for a tenth of a second");
+    CHECK(total > 930 * ms && total < 1070 * ms,
+          "video: the thinned clip still plays for its own length");
+    trvm_video_close(v);
 }
 
 static void test_font_find(void)
@@ -2790,6 +2970,7 @@ int main(void)
     test_theme_video_no_clips();
     test_theme_clip_no_video();
     test_theme_clip_bad();
+    test_theme_fps_range();
 
     test_format_validation();
     test_theme_format_checked();
@@ -2805,6 +2986,7 @@ int main(void)
     test_font_find();
     test_video_cache_limit();
     test_video_rotation_tag();
+    test_video_frame_times();
     test_jpeg_exif_orientation();
     test_field_gib_names();
     test_splice_opaque_color();

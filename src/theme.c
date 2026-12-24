@@ -158,11 +158,13 @@ static int parse_background(const char *rhs, struct trvm_bg *bg)
 /* ------------------------------------------------------------------ */
 
 /*
- * Parse the `fps` value: a positive number (int or float), stored into
- * `bg->fps`. The kind check is deferred to the end of the parse (like
+ * Parse the `fps` value: a number from 1 to 100 (int or float), stored
+ * into `bg->fps`. The kind check is deferred to the end of the parse (like
  * `clip =`), because a theme may list `fps =` before `background =`.
  * The range is generous; the engine caps the presentation rate at
  * TRVM_VIDEO_MAX_FPS and clamps higher values down to the source rate.
+ * Below 1 the setting would stop being a frame rate cap and turn a video
+ * into a slide show, so the low end stops at 1.
  */
 static int parse_fps(const char *rhs, struct trvm_bg *bg)
 {
@@ -171,7 +173,7 @@ static int parse_fps(const char *rhs, struct trvm_bg *bg)
     double f = strtod(rhs, &end);
     if (errno != 0 || end == rhs || *end != '\0')
         return TRVM_ERR_THEME_STRUCTURE;
-    if (f <= 0.0 || f > 100.0)
+    if (!(f >= 1.0 && f <= 100.0))
         return TRVM_ERR_THEME_STRUCTURE;
     bg->fps = f;
     return 0;
@@ -830,7 +832,8 @@ static int theme_load_into(const char *dir, struct trvm_theme *th,
                 int rc = parse_fps(rhs, &th->bg);
                 if (rc != 0) {
                     snprintf(err, err_len,
-                             "line %d: bad fps: %s",
+                             "line %d: bad fps: %s (use a number "
+                             "from 1 to 100)",
                              lineno, rhs);
                     LOAD_ERR(rc);
                 }

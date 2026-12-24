@@ -27,6 +27,13 @@
  * above about 82 fps; 60 leaves a margin and covers normal video. */
 #define TRVM_VIDEO_MAX_FPS 60
 
+/* The longest a frame stays on screen before the engine hands the same
+ * frame out again. Left without a new picture for a couple of seconds,
+ * the screen shows its built-in logo, and the widgets over a video are
+ * redrawn only when a frame is sent. Half a second matches how often a
+ * still theme is redrawn. */
+#define TRVM_VIDEO_RESEND_NS (500 * 1000 * 1000LL)
+
 /* The most clip segments one open accepts. Themes allow fewer
  * (TRVM_MAX_CLIPS); this bounds the engine's own arrays. */
 #define TRVM_VIDEO_MAX_SEGS 16
@@ -60,12 +67,19 @@ size_t trvm_video_cache_limit(void);
  * frame is left as stored). Pure, for the tests. */
 int trvm_video_rotation_tag(double degrees);
 
+struct trvm_video;
+
+/* How many frames the cache of an open clip holds, and how long frame
+ * `i` stays on screen in nanoseconds (0 when `i` is out of range). For
+ * the tests. */
+size_t trvm_video_frame_count(const struct trvm_video *v);
+long long trvm_video_frame_ns(const struct trvm_video *v, size_t i);
+
 /* One open, looping background clip. trvm_video_open fills the struct
  * and trvm_video_close releases the struct; the members are internal. */
 struct trvm_video {
     const char *path;          /* the source file, as given in the theme  */
     void *ctx;                /* demuxer + decoder + full frame cache    */
-    long long period_ns;      /* pacing: nanoseconds per frame slot      */
     long long deadline_ns;    /* pacing: monotonic deadline, next frame  */
 };
 
@@ -83,6 +97,9 @@ struct trvm_video {
  *                 engine presents min(clip rate, target_fps,
  *                 TRVM_VIDEO_MAX_FPS) frames per second; a lower rate
  *                 keeps fewer frames but the clip still plays at 1x.
+ *                 Each kept frame stays up for as long as the clip shows
+ *                 that frame, so a clip with a changing frame rate plays
+ *                 at 1x too.
  *   abort_flag    Optional. When *abort_flag turns non-zero, the
  *                 pre-pass stops and open fails, so a long clip can't
  *                 delay shutdown.
@@ -111,8 +128,11 @@ int trvm_video_open(const char *path,
 void trvm_video_close(struct trvm_video *v);
 
 /*
- * Wait for the next frame's time slot, then return that frame's cached
- * wire JPEG. After the last frame, the clip starts again from frame 0.
+ * Wait for the next frame's time, then return that frame's cached wire
+ * JPEG. After the last frame, the clip starts again from frame 0. The
+ * wait is never longer than TRVM_VIDEO_RESEND_NS: when the next frame is
+ * further away than that, the call returns the frame on screen once more,
+ * for the caller to send again (with fresh widgets).
  *
  *   jpeg, jpeg_len
  *                 The engine's cached bytes, valid until the next call
