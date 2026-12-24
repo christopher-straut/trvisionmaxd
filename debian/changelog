@@ -1,3 +1,15 @@
+trvisionmaxd (1.2.0) trixie; urgency=medium
+
+  * Use about a third of the CPU time for still themes, and about 7 MB
+    less memory.
+  * Use about 11 MB less memory for animated themes. The video decoder is
+    now a separate file, /usr/lib/trvisionmaxd/trvisionmaxd-video.so,
+    which the program loads only for a video background.
+  * Read drive temperatures every two seconds.
+  * Send each picture to the cooler as one USB transfer.
+
+ -- Christopher Straut <chris@straut.net>  Thu, 24 Dec 2026 11:10:21 -0500
+
 trvisionmaxd (1.1.0) trixie; urgency=medium
 
   * Fix 13 bugs found in a review of 1.0.0 (GitHub issues 1 to 13). The
