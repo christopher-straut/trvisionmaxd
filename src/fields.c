@@ -596,25 +596,31 @@ static void nvml_resolve(struct nvml_ctx *n)
     n->get_name  = (nvmlDeviceGetName_fn) dlsym(n->handle, "nvmlDeviceGetName");
 }
 
-static void nvml_load(struct nvml_ctx *n)
+/* Load NVIDIA's library and find the GPUs (n->have_gpu on success).
+ * Returns 1 if a later try could do better: the library is installed
+ * and usable, but couldn't start or found no GPU, which is what happens
+ * while the nvidia driver is still coming up. Returns 0 when the GPUs
+ * were found, and when there is no usable library (trying again won't
+ * change that). */
+static int nvml_load(struct nvml_ctx *n)
 {
     memset(n, 0, sizeof *n);
     n->handle = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!n->handle)
         n->handle = dlopen("libnvidia-ml.so", RTLD_NOW | RTLD_LOCAL);
     if (!n->handle)
-        return;
+        return 0;
     nvml_resolve(n);
     if (!n->init || !n->get_count || !n->get_handle || !n->get_util ||
         !n->get_temp || !n->get_mem || !n->shutdown) {
         dlclose(n->handle);
         n->handle = NULL;
-        return;
+        return 0;
     }
     if (n->init() != NVML_SUCCESS) {
         dlclose(n->handle);
         n->handle = NULL;
-        return;
+        return 1;
     }
     unsigned int count = 0;
     if (n->get_count(&count) != NVML_SUCCESS)
@@ -631,11 +637,12 @@ static void nvml_load(struct nvml_ctx *n)
     }
     if (n->n_dev > 0) {
         n->have_gpu = 1;
-    } else {
-        n->shutdown();
-        dlclose(n->handle);
-        n->handle = NULL;
+        return 0;
     }
+    n->shutdown();
+    dlclose(n->handle);
+    n->handle = NULL;
+    return 1;
 }
 
 /* Each value is present only if its own NVML call succeeded (a GPU that
@@ -711,8 +718,20 @@ struct trvm_sampler {
     int    count;       /* readings held (<= COUNTER_RING) */
     unsigned long seq;  /* polls so far (stamped into each snapshot) */
     int    gpu_wanted;  /* trvm_sampler_use_gpu called: NVML loaded */
+    double gpu_retry_gap; /* seconds between tries at loading NVML again;
+                           * 0 = no more tries (loaded, or no library) */
+    double gpu_retry_at;  /* mono_s() of the next try */
+    int    gpu_arrived;   /* a later try found the GPUs; not reported yet */
     struct nvml_ctx nvml;
 };
+
+/* NVIDIA's library can be installed and still find no GPU when the theme
+ * is loaded: at boot the service can start before the nvidia driver is
+ * ready. The sampler then tries again from trvm_sampler_poll, first after
+ * GPU_RETRY_FIRST_S and then at doubling gaps up to GPU_RETRY_MAX_S (each
+ * try loads and unloads the library, so the tries are kept sparse). */
+#define GPU_RETRY_FIRST_S 2.0
+#define GPU_RETRY_MAX_S   60.0
 
 /* Shortest window a rate is computed over. A poll closer than this to
  * every reading held (e.g. the daemon's priming poll right after init)
@@ -792,8 +811,34 @@ void trvm_sampler_use_gpu(struct trvm_sampler *s)
 {
     if (!s->gpu_wanted) {
         s->gpu_wanted = 1;
-        nvml_load(&s->nvml);
+        if (nvml_load(&s->nvml)) {
+            s->gpu_retry_gap = GPU_RETRY_FIRST_S;
+            s->gpu_retry_at = mono_s() + s->gpu_retry_gap;
+        }
     }
+}
+
+/* One more try at NVIDIA's library, if one is due at time `now`. */
+static void gpu_retry(struct trvm_sampler *s, double now)
+{
+    if (s->gpu_retry_gap <= 0.0 || now < s->gpu_retry_at)
+        return;
+    if (!nvml_load(&s->nvml)) {
+        s->gpu_retry_gap = 0.0;
+        s->gpu_arrived = s->nvml.have_gpu;
+        return;
+    }
+    s->gpu_retry_gap *= 2.0;
+    if (s->gpu_retry_gap > GPU_RETRY_MAX_S)
+        s->gpu_retry_gap = GPU_RETRY_MAX_S;
+    s->gpu_retry_at = now + s->gpu_retry_gap;
+}
+
+int trvm_sampler_gpu_arrived(struct trvm_sampler *s)
+{
+    const int arrived = s->gpu_arrived;
+    s->gpu_arrived = 0;
+    return arrived;
 }
 
 const char *trvm_sampler_note(const struct trvm_sampler *s)
@@ -804,6 +849,10 @@ const char *trvm_sampler_note(const struct trvm_sampler *s)
     trvm_hwmon_scan("/sys/class/hwmon", &hw);
     if (hw.n_amd > 0)
         return "";
+    if (s->gpu_retry_gap > 0.0)
+        return "NVIDIA's library reports no GPU yet (the driver may still "
+               "be loading). The gpu.* fields stay empty until the library "
+               "reports one";
     return "no NVIDIA or AMD GPU found; gpu.* fields stay empty";
 }
 
@@ -858,6 +907,8 @@ void trvm_sampler_poll(struct trvm_sampler *s, struct trvm_snap *snap)
     if (ref)
         compute_rates(ref, &now, snap);
     push_counters(s, &now);
+
+    gpu_retry(s, now.t);
 
     /* loadavg */
     double l1, l5, l15;

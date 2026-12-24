@@ -123,6 +123,14 @@ void trvm_sampler_use_gpu(struct trvm_sampler *s);
  * empty"). */
 const char *trvm_sampler_note(const struct trvm_sampler *s);
 
+/* NVIDIA's library can be installed and still report no GPU at
+ * trvm_sampler_use_gpu (the service can start before the nvidia driver is
+ * ready at boot). trvm_sampler_poll then tries the library again now and
+ * then. This returns 1 once, after the poll in which a later try found
+ * the GPUs, so the caller can log that the gpu.* fields have readings
+ * now. Every other call returns 0. */
+int trvm_sampler_gpu_arrived(struct trvm_sampler *s);
+
 /* ── Field lookup (name -> value in a snapshot) ─────────────────────
  * The renderer asks "what is `cpu.percent` right now?" by name. kind
  * is NUM for double-valued fields, STR for text fields (uptime, time),

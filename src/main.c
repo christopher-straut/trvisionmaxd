@@ -625,6 +625,9 @@ static void run_theme(struct trvm_theme *th, struct trvm_render *r,
         if (now_ms - last_sample_ms >= (long long)(TRVM_SAMPLE_PERIOD_S * 1000)) {
             trvm_sampler_poll(s, &snap);
             last_sample_ms = now_ms;
+            if (trvm_sampler_gpu_arrived(s))
+                fprintf(stderr, "note: NVIDIA's library reports a GPU "
+                        "now, so the gpu.* fields have readings\n");
         }
 
         trvm_snap_refresh_clock(&snap);
