@@ -37,32 +37,57 @@
 /* Background                                                          */
 /* ------------------------------------------------------------------ */
 
+/* Copy the first row of the portrait into every row below. */
+static void repeat_first_row(uint8_t *buf)
+{
+    const size_t stride = (size_t)TRVM_PORTRAIT_W * 3;
+    for (int y = 1; y < TRVM_PORTRAIT_H; y++)
+        memcpy(buf + (size_t)y * stride, buf, stride);
+}
+
+/* Fill one row of the portrait with one color. */
+static void fill_row(uint8_t *row, uint8_t r, uint8_t g, uint8_t b)
+{
+    for (int x = 0; x < TRVM_PORTRAIT_W; x++) {
+        row[x * 3 + 0] = r;
+        row[x * 3 + 1] = g;
+        row[x * 3 + 2] = b;
+    }
+}
+
 /* Solid fill across the whole portrait. */
 static void fill_color(uint8_t *buf, const struct trvm_color c)
 {
-    for (size_t i = 0; i < (size_t)TRVM_PORTRAIT_W * TRVM_PORTRAIT_H; i++) {
-        buf[i * 3 + 0] = c.r;
-        buf[i * 3 + 1] = c.g;
-        buf[i * 3 + 2] = c.b;
-    }
+    fill_row(buf, c.r, c.g, c.b);
+    repeat_first_row(buf);
 }
 
 /* Two-stop linear gradient. Vertical (default) is top (row 0) c1 -> bottom
  * c2; horizontal is left (col 0) c1 -> right c2. The blend coefficient is a
- * 0..1 lerp of the position along the axis. */
+ * 0..1 lerp of the position along the axis.
+ *
+ * The color depends on one coordinate only, so the blend is worked out
+ * once per row (vertical) or once per column (horizontal) and copied
+ * along the other axis. This runs for every frame of a still theme. */
 static void fill_gradient(uint8_t *buf, const struct trvm_color a,
                           const struct trvm_color b, int horizontal)
 {
-    for (int y = 0; y < TRVM_PORTRAIT_H; y++) {
+    if (horizontal) {
         for (int x = 0; x < TRVM_PORTRAIT_W; x++) {
-            double t = horizontal
-                       ? (double)x / (TRVM_PORTRAIT_W - 1)
-                       : (double)y / (TRVM_PORTRAIT_H - 1);
-            uint8_t *p = buf + ((size_t)y * TRVM_PORTRAIT_W + x) * 3;
-            p[0] = (uint8_t)(a.r + (b.r - a.r) * t);
-            p[1] = (uint8_t)(a.g + (b.g - a.g) * t);
-            p[2] = (uint8_t)(a.b + (b.b - a.b) * t);
+            const double t = (double)x / (TRVM_PORTRAIT_W - 1);
+            buf[x * 3 + 0] = (uint8_t)(a.r + (b.r - a.r) * t);
+            buf[x * 3 + 1] = (uint8_t)(a.g + (b.g - a.g) * t);
+            buf[x * 3 + 2] = (uint8_t)(a.b + (b.b - a.b) * t);
         }
+        repeat_first_row(buf);
+        return;
+    }
+    for (int y = 0; y < TRVM_PORTRAIT_H; y++) {
+        const double t = (double)y / (TRVM_PORTRAIT_H - 1);
+        fill_row(buf + (size_t)y * TRVM_PORTRAIT_W * 3,
+                 (uint8_t)(a.r + (b.r - a.r) * t),
+                 (uint8_t)(a.g + (b.g - a.g) * t),
+                 (uint8_t)(a.b + (b.b - a.b) * t));
     }
 }
 
