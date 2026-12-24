@@ -551,14 +551,14 @@ static int splice_frame(const struct trvm_render *r, const uint8_t *jpeg,
 /* Show one theme on the panel: poll -> compose -> push, until run_stopped(ctl).
  * For a static theme that's every 0.5 s; for a video background the loop is
  * frame-paced (one push per cached frame, at 1x), with the sampler throttled to
- * every 0.5 s. *lcd is the caller's connection (NULL = not connected yet); the
- * connection stays open on return. */
+ * every 0.5 s. *lcdp is the caller's connection (NULL = not connected yet),
+ * and run_theme changes *lcdp itself each time the panel connects or drops,
+ * so the caller (the picker's status line) always sees the current state.
+ * The connection stays open on return. */
 static void run_theme(struct trvm_theme *th, struct trvm_render *r,
                       struct trvm_sampler *s, struct usb_lcd **lcdp,
                       const struct run_ctl *ctl)
 {
-    struct usb_lcd *lcd = *lcdp;
-
     /* Prime the delta baselines before the first displayed frame (the
      * daemon's cadence would do this naturally; this poll does the
      * priming up front). */
@@ -575,7 +575,7 @@ static void run_theme(struct trvm_theme *th, struct trvm_render *r,
     if (th->bg.kind == TRVM_BG_VIDEO) {
         char verr[160];
         /* Connect first and show a loading screen during the pre-pass. */
-        struct loading_ctx lc = { &lcd, r, portrait, 0, 0, ctl };
+        struct loading_ctx lc = { lcdp, r, portrait, 0, 0, ctl };
         loading_progress(&lc, 0.0);
         /* Keep retrying while the video can't open (e.g. still being copied
          * in, or temporarily locked); fall back to the default color after
@@ -611,7 +611,7 @@ static void run_theme(struct trvm_theme *th, struct trvm_render *r,
 
     while (!run_stopped(ctl)) {
         /* (Re)connect if we don't have a live connection yet. */
-        if (lcd == NULL && !lcd_try_connect(&lcd)) {
+        if (*lcdp == NULL && !lcd_try_connect(lcdp)) {
             run_wait(ctl, RECONNECT_SETTLE_MS);
             continue;
         }
@@ -684,14 +684,14 @@ static void run_theme(struct trvm_theme *th, struct trvm_render *r,
             }
 
             int jrc = composed
-                ? usb_lcd_send_jpeg(lcd, composed, composed_len)
-                : usb_lcd_send_jpeg(lcd, cached, cached_len);
+                ? usb_lcd_send_jpeg(*lcdp, composed, composed_len)
+                : usb_lcd_send_jpeg(*lcdp, cached, cached_len);
             free(composed);
             if (jrc != 0) {
                 fprintf(stderr, "send failed (rc=%d): %s, reconnecting...\n",
                         jrc, err_code_msg(jrc));
-                usb_lcd_close(lcd);
-                lcd = NULL;
+                usb_lcd_close(*lcdp);
+                *lcdp = NULL;
             }
             continue; /* the engine already slept for this slot */
         }
@@ -703,12 +703,12 @@ static void run_theme(struct trvm_theme *th, struct trvm_render *r,
             run_wait(ctl, TICK_US / 1000);
             continue;
         }
-        int rc2 = usb_lcd_send_frame(lcd, portrait);
+        int rc2 = usb_lcd_send_frame(*lcdp, portrait);
         if (rc2 != 0) {
             fprintf(stderr, "send failed (rc=%d): %s, reconnecting...\n",
                     rc2, err_code_msg(rc2));
-            usb_lcd_close(lcd);
-            lcd = NULL;
+            usb_lcd_close(*lcdp);
+            *lcdp = NULL;
             run_wait(ctl, RECONNECT_SETTLE_MS);
             continue;
         }
@@ -722,7 +722,6 @@ static void run_theme(struct trvm_theme *th, struct trvm_render *r,
 
     if (vv)
         trvm_video_close(vv);
-    *lcdp = lcd;
 }
 
 /* The daemon: show the theme until SIGINT / SIGTERM. A theme that is
