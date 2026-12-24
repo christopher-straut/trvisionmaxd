@@ -35,10 +35,40 @@
 #include <freetype/freetype.h>
 #include <fontconfig/fontconfig.h>
 
+/*
+ * One glyph at one size, as FreeType loaded it. A theme draws the same
+ * few glyphs over and over (the digits, a colon, a percent sign), and
+ * loading a glyph means running the font's hinting program each time,
+ * which was most of the work of drawing a still theme. So each font
+ * remembers what FreeType answered: the advance for measuring a line, and
+ * the rendered coverage bitmap for drawing one.
+ */
+struct glyph {
+    uint32_t cp;          /* the codepoint                                */
+    uint16_t px;          /* the size; 0 marks an empty slot              */
+    int8_t   state;       /* GLYPH_MISSING, GLYPH_MEASURED, GLYPH_DRAWN   */
+    int16_t  advance;     /* pen advance, pixels                          */
+    int16_t  left, top;   /* bitmap origin from the pen (bitmap_left/top) */
+    uint16_t w, rows;     /* bitmap size; 0 x 0 for a glyph with no ink   */
+    uint8_t *bitmap;      /* w * rows coverage bytes, or NULL             */
+};
+enum { GLYPH_MISSING = -1,   /* FreeType has no such glyph               */
+       GLYPH_MEASURED = 1,   /* advance known                            */
+       GLYPH_DRAWN = 2 };    /* advance and bitmap known (bitmap kept)   */
+
+/* Slots per font: a glyph and size hash to one slot, and a different
+ * glyph that lands on a taken slot replaces what was there. */
+#define GLYPH_SLOTS 256
+/* The most bitmap bytes one font keeps. A glyph that doesn't fit is
+ * rendered afresh each time it is drawn, as every glyph once was. */
+#define GLYPH_BITMAP_BUDGET (256 * 1024)
+
 struct trvm_font {
     FT_Library library;   /* owns the face */
     FT_Face    face;
     int       px;         /* last size set on the face (0 = none) */
+    struct glyph glyphs[GLYPH_SLOTS];
+    size_t    bitmap_bytes;   /* sum of the kept bitmaps' sizes */
 };
 
 /* Used when fontconfig can't answer (no configuration at all). */
@@ -239,6 +269,8 @@ int trvm_font_open(struct trvm_font **out, const char *path, int index)
 void trvm_font_close(struct trvm_font *f)
 {
     if (!f) return;
+    for (int i = 0; i < GLYPH_SLOTS; i++)
+        free(f->glyphs[i].bitmap);
     FT_Done_Face(f->face);
     FT_Done_FreeType(f->library);
     free(f);
@@ -253,6 +285,34 @@ static void ensure_px(const struct trvm_font *f, int px)
         FT_Set_Pixel_Sizes(f->face, 0, px);
         m->px = px;
     }
+}
+
+/* The slot for a glyph at a size, loaded and measured if the slot held
+ * something else. Never NULL. */
+static struct glyph *glyph_get(const struct trvm_font *f, unsigned int cp,
+                               int px)
+{
+    struct trvm_font *m = (struct trvm_font *)(uintptr_t)f;
+    struct glyph *g = &m->glyphs[((cp * 2654435761u) ^ ((unsigned)px * 40503u))
+                                 % GLYPH_SLOTS];
+    if (g->px == px && g->cp == cp)
+        return g;
+
+    if (g->bitmap) {
+        m->bitmap_bytes -= (size_t)g->w * g->rows;
+        free(g->bitmap);
+    }
+    memset(g, 0, sizeof *g);
+    g->cp = cp;
+    g->px = (uint16_t)px;
+    ensure_px(f, px);
+    if (FT_Load_Char(f->face, cp, FT_LOAD_DEFAULT) != 0) {
+        g->state = GLYPH_MISSING;
+    } else {
+        g->state = GLYPH_MEASURED;
+        g->advance = (int16_t)(f->face->glyph->advance.x >> 6);
+    }
+    return g;
 }
 
 int trvm_font_text_height(const struct trvm_font *f, int px)
@@ -309,9 +369,6 @@ static int utf8_next(const char **p, unsigned int *cp)
 
 int trvm_font_text_width(const struct trvm_font *f, const char *utf8, int px)
 {
-    ensure_px(f, px);
-    FT_Face face = f->face;
-
     int x = 0;
     while (*utf8) {
         unsigned int cp;
@@ -319,8 +376,9 @@ int trvm_font_text_width(const struct trvm_font *f, const char *utf8, int px)
             x += px / 2;       /* invalid byte: same advance as draw */
             continue;
         }
-        if (FT_Load_Char(face, cp, FT_LOAD_DEFAULT) == 0)
-            x += face->glyph->advance.x >> 6;
+        const struct glyph *g = glyph_get(f, cp, px);
+        if (g->state != GLYPH_MISSING)
+            x += g->advance;
         else
             x += px / 2;       /* .notdef: advance by half an em */
     }
@@ -337,7 +395,6 @@ static void trvm_font_draw_clipped(struct trvm_font *f,
                     const char *utf8,
                     int clip_x0, int clip_x1)
 {
-    ensure_px(f, px);
     FT_Face face = f->face;
 
     while (*utf8) {
@@ -347,13 +404,52 @@ static void trvm_font_draw_clipped(struct trvm_font *f,
             continue;
         }
 
-        if (FT_Load_Char(face, cp, FT_LOAD_RENDER) != 0) {
+        struct glyph *gl = glyph_get(f, cp, px);
+        if (gl->state == GLYPH_MISSING) {
             x += px / 2;       /* .notdef: skip the advance */
             continue;
         }
 
-        FT_GlyphSlot slot = face->glyph;
-        FT_Bitmap *bmp = &slot->bitmap;
+        /* The coverage bitmap: the kept copy, or FreeType's own after a
+         * render. A first render keeps a copy if the font's budget
+         * allows, and a glyph with no ink (a space) is remembered as
+         * 0 x 0, so neither is rendered again. */
+        const uint8_t *bits = gl->bitmap;
+        unsigned int bw = gl->w, brows = gl->rows;
+        int pitch = (int)gl->w, left = gl->left, top = gl->top;
+        if (gl->state != GLYPH_DRAWN) {
+            ensure_px(f, px);
+            if (FT_Load_Char(face, cp, FT_LOAD_RENDER) != 0) {
+                x += px / 2;
+                continue;
+            }
+            const FT_GlyphSlot slot = face->glyph;
+            const FT_Bitmap *bmp = &slot->bitmap;
+            const int ink = bmp->pixel_mode == FT_PIXEL_MODE_GRAY &&
+                            bmp->width > 0 && bmp->rows > 0;
+            bits = ink ? bmp->buffer : NULL;
+            bw = ink ? bmp->width : 0;
+            brows = ink ? bmp->rows : 0;
+            pitch = bmp->pitch;
+            left = slot->bitmap_left;
+            top = slot->bitmap_top;
+            const size_t bytes = (size_t)bw * brows;
+            if (!ink) {
+                gl->state = GLYPH_DRAWN;           /* nothing to draw */
+            } else if (bw <= UINT16_MAX && brows <= UINT16_MAX &&
+                       f->bitmap_bytes + bytes <= GLYPH_BITMAP_BUDGET &&
+                       (gl->bitmap = malloc(bytes)) != NULL) {
+                for (unsigned int r_ = 0; r_ < brows; r_++)
+                    memcpy(gl->bitmap + (size_t)r_ * bw,
+                           bmp->buffer + (size_t)r_ * (size_t)pitch, bw);
+                gl->w = (uint16_t)bw;
+                gl->rows = (uint16_t)brows;
+                gl->left = (int16_t)left;
+                gl->top = (int16_t)top;
+                gl->state = GLYPH_DRAWN;
+                f->bitmap_bytes += bytes;
+            }
+        }
 
         /* Pen origin of this glyph in buffer coordinates: the baseline
          * runs at y. In FreeType's pen coordinates the bitmap's top row is
@@ -361,15 +457,14 @@ static void trvm_font_draw_clipped(struct trvm_font *f,
          * y - bitmap_top (not y + bitmap_top). Left edge is x + bitmap_left.
          * The outer per-row loop below bounds-checks, so glyphs partly above
          * the top of the buffer are simply clipped. */
-        if (bmp->pixel_mode == FT_PIXEL_MODE_GRAY && bmp->width > 0 &&
-            bmp->rows > 0) {
-            int gx0 = x + slot->bitmap_left;
-            int gy0 = y - (int)slot->bitmap_top;
-            for (unsigned int gy = 0; gy < bmp->rows; gy++) {
-                int by = gy0 + gy;
+        if (bits != NULL) {
+            int gx0 = x + left;
+            int gy0 = y - top;
+            for (unsigned int gy = 0; gy < brows; gy++) {
+                int by = gy0 + (int)gy;
                 if (by < 0 || by >= buf_h) continue;
-                const uint8_t *row = bmp->buffer + gy * bmp->pitch;
-                for (unsigned int gx = 0; gx < bmp->width; gx++) {
+                const uint8_t *row = bits + (size_t)gy * (size_t)pitch;
+                for (unsigned int gx = 0; gx < bw; gx++) {
                     int bx = gx0 + gx;
                     if (bx < clip_x0 || bx >= clip_x1 || bx >= buf_w)
                         continue;
@@ -387,7 +482,7 @@ static void trvm_font_draw_clipped(struct trvm_font *f,
                 }
             }
         }
-        x += slot->advance.x >> 6;
+        x += gl->advance;
     }
 }
 
