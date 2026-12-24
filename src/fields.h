@@ -193,7 +193,10 @@ int  trvm_format_valid_number(const char *fmt);
  * A suffix is always appended when a unit is requested, e.g.
  * "12.3 MB/s", "1.23 Gbps", "42 B/s".
  *
- * Returns 1 and fills `out` on success; 0 if the buffer was too small. */
+ * Returns 1 and fills `out` on success; 0 if the text doesn't fit (the
+ * number alone is limited to 47 characters, which a format with a huge
+ * width can pass). On 0, `out` holds an empty or cut-off string, never
+ * stale bytes. */
 int  trvm_format_rate(double value, const char *fmt, const char *unit,
                       char *out, size_t n);
 

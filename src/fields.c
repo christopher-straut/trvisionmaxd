@@ -1215,6 +1215,10 @@ static const struct rate_unit kRateUnits[] = {
 int trvm_format_rate(double value, const char *fmt, const char *unit,
                       char *out, size_t n)
 {
+    /* Every failure below leaves `out` an empty string, so a caller that
+     * goes on to use `out` anyway reads nothing stale. */
+    if (n > 0)
+        out[0] = '\0';
     /* `fmt` is the raw theme format; an empty one means "use the
      * renderer default" (same as widget_text's plain %.0f). */
     const char *use_fmt = (fmt && fmt[0]) ? fmt : "%.0f";

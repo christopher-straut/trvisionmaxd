@@ -743,9 +743,10 @@ static void paint_bar(struct trvm_render *r, const struct trvm_widget *w,
          * format, with an optional unit= suffix: "53" for the default,
          * "42.7" for %.1f, "12 MB/s" for unit=mb. trvm_format_rate
          * applies the format, then appends the unit. */
-        trvm_format_rate(v, w->format_set ? w->format : NULL,
-                         w->unit_set ? w->unit : "",
-                         text, sizeof text);
+        if (!trvm_format_rate(v, w->format_set ? w->format : NULL,
+                              w->unit_set ? w->unit : "",
+                              text, sizeof text))
+            return;   /* the text doesn't fit: the bar goes without */
         /* Fit the overlay to the bar's height (and width): the em-box must
          * fit the thin bar, otherwise the number balloons to the full box
          * height. A `size` / `scale` set in the theme still wins. */

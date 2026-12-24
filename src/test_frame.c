@@ -910,6 +910,18 @@ static void test_rate_format(void)
     /* The widget default is "%.0f" via the renderer, but the helper
      * treats an empty/NULL fmt identically. */
     fmt_rate_check(1536.0, "%.1f", "kib", "1.5 KiB/s", msg);
+
+    /* A format whose width makes the number too long fails, and leaves
+     * an empty string behind, not whatever the buffer held before. */
+    char out[64];
+    memset(out, 'x', sizeof out);
+    CHECK(trvm_format_rate(1234567, "%60.0f", "kb", out, sizeof out) == 0 &&
+          out[0] == '\0',
+          "rate: a number too long for its unit fails with an empty string");
+    memset(out, 'x', sizeof out);
+    CHECK(trvm_format_rate(1234567, "%60.0f", "auto", out, sizeof out) == 0 &&
+          out[0] == '\0',
+          "rate: the same with unit=auto");
 }
 
 /* ------------------------------------------------------------------ */
@@ -2495,6 +2507,31 @@ static void test_render_features(void)
         CHECK(ok, cases[i].what);
         free(f);
     }
+
+    /* A bar whose overlay text can't be formatted (the width makes the
+     * number too long for its unit) is drawn without the text. The
+     * painter once went on to draw whatever its text buffer held. */
+    memset(&snap, 0, sizeof snap);
+    snap.have_cpu_pct = 1;
+    snap.cpu_pct = 50;
+    uint8_t *fb = render_txt("f-bar-longfmt", "background = color #000000\n"
+                             "[widgets]\nb = type=bar x=0 y=0 w=100 h=10 "
+                             "field=cpu.percent fill=#102030 track=#405060 "
+                             "overlay=yes unit=kb format=%60.0f\n", &snap, 1);
+    int bar_ok = 0;
+    if (fb) {
+        int clean = 1;
+        for (int yy = 0; yy < PH / 10 && clean; yy++)
+            for (int xx = 0; xx < PW; xx++) {
+                px_get(fb, PW, xx, yy, &r, &g, &b);
+                const int fill = (r == 0x10 && g == 0x20 && b == 0x30);
+                const int track = (r == 0x40 && g == 0x50 && b == 0x60);
+                if (!fill && !track) { clean = 0; break; }
+            }
+        bar_ok = clean;
+    }
+    CHECK(bar_ok, "bar: overlay text that can't be formatted is left out");
+    free(fb);
 
     /* A 50 % rect blends halfway into the background. */
     memset(&snap, 0, sizeof snap);
