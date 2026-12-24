@@ -102,8 +102,38 @@ struct trvm_sampler;
 int  trvm_sampler_init(struct trvm_sampler **out);
 void trvm_sampler_free(struct trvm_sampler *s);
 
-/* Sample everything now into *snap. Always returns 0. */
+/* Sample now into *snap: every source the sampler has been told to
+ * read (all of them unless trvm_sampler_want said otherwise). The fields
+ * of a source that isn't read are absent, as they are on a machine
+ * without that hardware. */
 void trvm_sampler_poll(struct trvm_sampler *s, struct trvm_snap *snap);
+
+/* The places the readings come from. Some cost more than their numbers
+ * suggest: a drive's temperature is a command to the drive, about 5 ms
+ * each on an NVMe drive, and the daemon samples twice a second. So the
+ * daemon reads only the sources its theme shows. */
+#define TRVM_SRC_CPU        (1u << 0)   /* /proc/stat: cpu.percent        */
+#define TRVM_SRC_LOAD       (1u << 1)   /* /proc/loadavg: cpu.load*       */
+#define TRVM_SRC_MEM        (1u << 2)   /* /proc/meminfo: mem.*           */
+#define TRVM_SRC_DISK_IO    (1u << 3)   /* /proc/diskstats: disk.*_bps    */
+#define TRVM_SRC_NET        (1u << 4)   /* /proc/net/dev: net.*           */
+#define TRVM_SRC_CPU_TEMP   (1u << 5)   /* hwmon: cpu.temp_*              */
+#define TRVM_SRC_DISK_TEMP  (1u << 6)   /* hwmon: disk.temp_c and drives  */
+#define TRVM_SRC_GPU        (1u << 7)   /* NVIDIA's library, hwmon: gpu.* */
+#define TRVM_SRC_ALL        0xFFu
+
+/* The sources field `name` is read from: 0 for `time` and `uptime`
+ * (the clock fields, which every snapshot has) and for an empty name (a
+ * widget that shows no field), and TRVM_SRC_ALL for a name that isn't a
+ * field, so a caller that adds the answers up for a theme errs on the
+ * side of reading too much. */
+unsigned trvm_field_sources(const char *name);
+
+/* Tell the sampler which sources to read from now on (TRVM_SRC_* bits
+ * or'ed together). A new sampler reads them all. A rate field (cpu.percent,
+ * the disk and network speeds) needs two readings about half a second
+ * apart, so it stays absent for that long after its source is added. */
+void trvm_sampler_want(struct trvm_sampler *s, unsigned sources);
 
 /* Re-read just the clock fields (`time`, `uptime`) into *snap, leaving the
  * sampled values alone. The daemon calls this before every render so a clock
@@ -227,6 +257,12 @@ struct trvm_hwmon_info {
     int  amd_main;                  /* index of the most VRAM, or -1 */
 };
 void trvm_hwmon_scan(const char *root, struct trvm_hwmon_info *out);
+
+/* The same scan, reading only the adapters that feed `sources`
+ * (TRVM_SRC_CPU_TEMP, TRVM_SRC_DISK_TEMP, TRVM_SRC_GPU). The rest stay
+ * as on a machine without them. */
+void trvm_hwmon_scan_for(const char *root, unsigned sources,
+                         struct trvm_hwmon_info *out);
 
 /* ── Disk I/O counters (pure over a diskstats file + sysfs tree; tested) ──
  * Sum the sectors read / written in `diskstats_path` (a /proc/diskstats
