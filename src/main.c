@@ -473,6 +473,7 @@ struct run_ctl {
     volatile sig_atomic_t *stop;
     void (*wait)(void *user, long ms);
     void *user;
+    int keep_decoder;   /* more videos will follow: keep the decoder loaded */
 };
 
 static int run_stopped(const struct run_ctl *ctl)
@@ -612,6 +613,10 @@ static void run_theme(struct trvm_theme *th, struct trvm_render *r,
             fprintf(stderr,
                     "video: giving up on %s, using the default background color\n",
                     th->bg.path);
+        /* The frames are cached (or the video is given up on), so the
+         * decoder and ffmpeg have nothing left to do. */
+        if (!ctl->keep_decoder)
+            trvm_video_unload_decoder();
     }
 
     /* Sample every TRVM_SAMPLE_PERIOD_S and reuse `snap` between samples
@@ -773,7 +778,7 @@ static void daemon_run(const char *theme_spec)
     printf("theme: %s\n", dir);
 
     struct usb_lcd *lcd = NULL;
-    const struct run_ctl ctl = { &g_quit, NULL, NULL };
+    const struct run_ctl ctl = { &g_quit, NULL, NULL, 0 };
     run_theme(th, r, s, &lcd, &ctl);
 
     usb_lcd_close(lcd);
@@ -1329,7 +1334,7 @@ static int cmd_pick(void)
     struct trvm_sampler *s = NULL;
     if (trvm_sampler_init(&s) != 0)
         p.action = PICK_CANCEL;
-    const struct run_ctl ctl = { &p.stop, pick_wait, &p };
+    const struct run_ctl ctl = { &p.stop, pick_wait, &p, 1 };
 
     while (p.action != PICK_CANCEL && p.action != PICK_ACCEPT) {
         p.action = PICK_NONE;

@@ -14,3 +14,4 @@ debian/*.debhelper
 debian/*.debhelper.log
 debian/trvisionmaxd/
 debian/trvisionmaxd.dbg-symbols
+/trvisionmaxd-video.so
