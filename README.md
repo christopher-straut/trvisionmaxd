@@ -272,9 +272,9 @@ seconds, so the program sends a fresh picture at least twice a second.
 How much work the program does depends on the theme. These numbers were
 measured on an AMD Ryzen 9 5900XT:
 
-- **Still background.** Twice a second, the program draws the
-  background and the widgets and compresses the result as a JPEG. A
-  still theme uses under half a percent of one CPU core.
+- **Still background.** Twice a second, the program draws the picture
+  and re-encodes only the parts that changed. A still theme uses under
+  half a percent of one CPU core.
 - **Animated background without widgets.** At startup, the program
   decodes the video once and stores every frame as a JPEG that is ready
   to send. After that, the program only sends the stored frames, which
