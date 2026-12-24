@@ -230,14 +230,16 @@ int trvm_render_open(struct trvm_render **out, const struct trvm_theme *theme)
      * system default. */
     char path[PATH_MAX];
     const char *font_file = NULL;  /* NULL -> system default */
+    int font_index = 0;            /* the face inside font_file */
     if (theme->font_set && theme->font[0]) {
-        if (trvm_font_find(theme->font, theme->dir, path, sizeof path) != 0) {
+        if (trvm_font_find(theme->font, theme->dir, path, sizeof path,
+                           &font_index) != 0) {
             rc = TRVM_ERR_FONT_MISSING;
             goto fail;
         }
         font_file = path;
     }
-    if (trvm_font_open(&r->font, font_file) != 0) {
+    if (trvm_font_open(&r->font, font_file, font_index) != 0) {
         rc = TRVM_ERR_FONT_MISSING;
         goto fail;
     }
@@ -266,8 +268,9 @@ int trvm_render_open(struct trvm_render **out, const struct trvm_theme *theme)
                     break;
                 }
             if (r->wfonts[i] == r->font) {
-                if (trvm_font_find(w->font, theme->dir, path, sizeof path) != 0 ||
-                    trvm_font_open(&r->wfonts[i], path) != 0) {
+                if (trvm_font_find(w->font, theme->dir, path, sizeof path,
+                                   &font_index) != 0 ||
+                    trvm_font_open(&r->wfonts[i], path, font_index) != 0) {
                     r->wfonts[i] = r->font;
                     rc = TRVM_ERR_FONT_MISSING;
                     goto fail;

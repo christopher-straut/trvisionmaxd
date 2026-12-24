@@ -1816,33 +1816,33 @@ static void test_font_find(void)
 {
     char path[PATH_MAX], dir[PATH_MAX], file[PATH_MAX + 16];
 
-    CHECK(trvm_font_find("DejaVu Sans:bold", NULL, path, sizeof path) == 0 &&
+    CHECK(trvm_font_find("DejaVu Sans:bold", NULL, path, sizeof path, NULL) == 0 &&
           ends_with(path, "/DejaVuSans-Bold.ttf"),
           "font: name \"DejaVu Sans:bold\" -> DejaVuSans-Bold.ttf");
-    CHECK(trvm_font_find("DejaVu Sans Mono", NULL, path, sizeof path) == 0 &&
+    CHECK(trvm_font_find("DejaVu Sans Mono", NULL, path, sizeof path, NULL) == 0 &&
           ends_with(path, "/DejaVuSansMono.ttf"),
           "font: name \"DejaVu Sans Mono\" -> DejaVuSansMono.ttf");
     CHECK(trvm_font_find("/no/such/dir/DejaVuSans.ttf", NULL, path,
-                         sizeof path) == 0 &&
+                         sizeof path, NULL) == 0 &&
           ends_with(path, "/DejaVuSans.ttf") && access(path, R_OK) == 0,
           "font: a missing absolute path finds the same file installed elsewhere");
     CHECK(trvm_font_find("/no/such/dir/NoSuchFontAnywhere.ttf", NULL, path,
-                         sizeof path) != 0,
+                         sizeof path, NULL) != 0,
           "font: a missing file that isn't installed anywhere is an error");
     CHECK(trvm_font_find("Surely Not An Installed Family", NULL, path,
-                         sizeof path) == 0 && access(path, R_OK) == 0,
+                         sizeof path, NULL) == 0 && access(path, R_OK) == 0,
           "font: an uninstalled family falls back to fontconfig's match");
 
     /* A font file in the theme folder, by relative name. */
     snprintf(dir, sizeof dir, "%s/font-theme", tmp_root());
     snprintf(file, sizeof file, "%s/mine.ttf", dir);
     char src[PATH_MAX];
-    int ok = trvm_font_find("DejaVu Serif", NULL, src, sizeof src) == 0 &&
+    int ok = trvm_font_find("DejaVu Serif", NULL, src, sizeof src, NULL) == 0 &&
              mkdir(dir, 0700) == 0 && symlink(src, file) == 0;
-    CHECK(ok && trvm_font_find("mine.ttf", dir, path, sizeof path) == 0 &&
+    CHECK(ok && trvm_font_find("mine.ttf", dir, path, sizeof path, NULL) == 0 &&
           strcmp(path, file) == 0,
           "font: a relative file is found in the theme folder");
-    CHECK(trvm_font_find("missing.ttf", dir, path, sizeof path) != 0,
+    CHECK(trvm_font_find("missing.ttf", dir, path, sizeof path, NULL) != 0,
           "font: a relative file that isn't there is an error");
 
     /* Quoted and unquoted names in a theme, theme-wide and per widget. */

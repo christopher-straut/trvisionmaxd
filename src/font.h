@@ -18,10 +18,13 @@
 
 struct trvm_font;
 
-/* Open the font at `path` (NULL -> the built-in default).
+/* Open the font at `path` (NULL -> the built-in default). `index` picks
+ * the face inside the file, as trvm_font_find returns the index: 0 for
+ * an ordinary font file, another number for one face of a collection
+ * (.ttc) or one named style of a variable font.
  * Returns 0, or TRVM_ERR_FONT_MISSING if the file can't be loaded as
  * a font (FreeType accepts both TTF and CFF/OTF). */
-int  trvm_font_open(struct trvm_font **out, const char *path);
+int  trvm_font_open(struct trvm_font **out, const char *path, int index);
 void trvm_font_close(struct trvm_font *f);
 
 /* The default font file (DejaVu Sans Mono; NULL-safe). */
@@ -35,9 +38,13 @@ const char *trvm_font_default_path(void);
  *   - otherwise a fontconfig name: "DejaVu Sans", "DejaVu Sans:bold",
  *     "monospace". If that family isn't installed, fontconfig's closest
  *     match is used and a note says so on stderr.
- * Returns 0 with the path in out, or TRVM_ERR_FONT_MISSING. */
+ * Returns 0 with the path in out, or TRVM_ERR_FONT_MISSING. One file can
+ * hold several faces: a collection holds a few fonts, and a variable
+ * font holds its named styles ("Bold", "Light"). *index (if not NULL)
+ * gets the face fontconfig matched, for trvm_font_open. A file named
+ * directly gets 0. */
 int trvm_font_find(const char *spec, const char *theme_dir,
-                   char *out, size_t n);
+                   char *out, size_t n, int *index);
 
 /* Pixel height of a line at `px` (the em-box, ~px). */
 int  trvm_font_text_height(const struct trvm_font *f, int px);

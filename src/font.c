@@ -103,8 +103,11 @@ static int is_generic_family(const char *f)
     return 0;
 }
 
-/* A fontconfig name ("DejaVu Sans:bold") -> the best installed file. */
-static int fc_find_by_name(const char *name, char *out, size_t n)
+/* A fontconfig name ("DejaVu Sans:bold") -> the best installed file, and
+ * the face inside that file. Without the face, "Family:bold" would open
+ * the first face of a collection or the regular style of a variable font
+ * whatever fontconfig matched. */
+static int fc_find_by_name(const char *name, char *out, size_t n, int *index)
 {
     if (!fc_ready())
         return TRVM_ERR_FONT_MISSING;
@@ -129,6 +132,10 @@ static int fc_find_by_name(const char *name, char *out, size_t n)
     FcChar8 *file;
     if (FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch)
         rc = copy_path((const char *)file, out, n);
+    int idx = 0;
+    if (rc == 0 && FcPatternGetInteger(match, FC_INDEX, 0, &idx) ==
+                   FcResultMatch && idx > 0)
+        *index = idx;
 
     /* Say so when the family asked for isn't what was found: usually a
      * font that isn't installed, or "Family Bold" for "Family:bold". */
@@ -156,14 +163,18 @@ static int ends_with_ci(const char *s, const char *suffix)
 }
 
 int trvm_font_find(const char *spec, const char *theme_dir,
-                   char *out, size_t n)
+                   char *out, size_t n, int *index)
 {
+    int unused;
+    if (!index)
+        index = &unused;
+    *index = 0;
     if (!spec || !spec[0])
         return TRVM_ERR_FONT_MISSING;
     const int is_file = strchr(spec, '/') || ends_with_ci(spec, ".ttf") ||
                         ends_with_ci(spec, ".otf") || ends_with_ci(spec, ".ttc");
     if (!is_file)
-        return fc_find_by_name(spec, out, n);
+        return fc_find_by_name(spec, out, n, index);
 
     char path[PATH_MAX];
     int len = (spec[0] == '/' || !theme_dir)
@@ -182,7 +193,7 @@ int trvm_font_find(const char *spec, const char *theme_dir,
     return TRVM_ERR_FONT_MISSING;
 }
 
-int trvm_font_open(struct trvm_font **out, const char *path)
+int trvm_font_open(struct trvm_font **out, const char *path, int index)
 {
     FT_Library lib;
     if (FT_Init_FreeType(&lib) != 0)
@@ -191,11 +202,23 @@ int trvm_font_open(struct trvm_font **out, const char *path)
     /* No path: DejaVu Sans Mono wherever the font is installed (or the closest
      * monospace font), else the Debian location as a last resort. */
     char def[PATH_MAX];
-    const char *file = path && path[0] ? path
-                     : trvm_font_find(kDefaultName, NULL, def, sizeof def) == 0
-                       ? def : kDefaultFont;
+    const char *file = path;
+    if (!file || !file[0]) {
+        file = kDefaultFont;
+        index = 0;
+        if (trvm_font_find(kDefaultName, NULL, def, sizeof def, &index) == 0)
+            file = def;
+        else
+            index = 0;
+    }
+    /* The index is FreeType's own: the face in the low 16 bits, a
+     * variable font's named style above them. If FreeType won't take the
+     * style (fontconfig also lists a variable font's whole range, which
+     * has no style number FreeType knows), open the plain face. */
     FT_Face face;
-    if (FT_New_Face(lib, file, 0, &face) != 0) {
+    if (FT_New_Face(lib, file, index, &face) != 0 &&
+        (index <= 0xFFFF ||
+         FT_New_Face(lib, file, index & 0xFFFF, &face) != 0)) {
         FT_Done_FreeType(lib);
         return TRVM_ERR_FONT_MISSING;
     }
