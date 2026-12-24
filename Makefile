@@ -63,7 +63,10 @@ ALL := $(FRAME) $(JPEG) $(USB) $(FIELDS) $(FONT) $(THEME) $(RENDER) $(VIDEO) $(M
 
 all: $(TARGET)
 
-$(TARGET): $(ALL) $(wildcard $(SRC)/*.h)
+# debian/changelog is a prerequisite because the version comes from there:
+# a new changelog entry must rebuild the binary, or --version keeps
+# printing the old version.
+$(TARGET): $(ALL) $(wildcard $(SRC)/*.h) debian/changelog
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(ALL) $(LDLIBS)
 
 # The unit tests link every module except main.c (theme, fields, render,
