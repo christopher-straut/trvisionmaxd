@@ -57,7 +57,7 @@ Download the `.deb` file from the [Releases](../../releases) page, then
 install it, using the file name of the version you downloaded:
 
 ```sh
-sudo apt install ./trvisionmaxd_1.0.0_amd64.deb
+sudo apt install ./trvisionmaxd_1.1.0_amd64.deb
 ```
 
 There's nothing else to set up. Within a few seconds, the cooler's screen
@@ -86,7 +86,7 @@ Download the newer `.deb` file from the [Releases](../../releases) page
 and install it the same way. For example, to upgrade to version 1.1.0:
 
 ```sh
-sudo apt install ./trvisionmaxd_1.1.0-1_amd64.deb
+sudo apt install ./trvisionmaxd_1.1.0_amd64.deb
 ```
 
 The service restarts by itself on the new version. Your settings and
@@ -97,7 +97,7 @@ the package again yourself without changing the version number, add
 `--reinstall`:
 
 ```sh
-sudo apt install --reinstall ./trvisionmaxd_1.0.0_amd64.deb
+sudo apt install --reinstall ./trvisionmaxd_1.1.0_amd64.deb
 ```
 
 `trvisionmaxd --pick` saves your theme choice in

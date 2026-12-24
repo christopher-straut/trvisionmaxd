@@ -1,3 +1,15 @@
+trvisionmaxd (1.1.0) trixie; urgency=medium
+
+  * Fix 13 bugs found in a review of 1.0.0 (GitHub issues 1 to 13). The
+    service now shows the default theme when a theme's picture or font
+    file is missing. Phone photos and more kinds of video play upright
+    and at the right speed. The theme picker handles a broken theme and
+    a lost terminal.
+  * Use about a third less CPU for animated themes with widgets.
+  * An fps setting below 1 is now a theme error.
+
+ -- Christopher Straut <chris@straut.net>  Thu, 24 Dec 2026 00:07:02 -0500
+
 trvisionmaxd (1.0.0) trixie; urgency=medium
 
   * Initial release.
