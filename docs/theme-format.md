@@ -329,6 +329,9 @@ The daemon takes a new reading of every field twice a second. The CPU
 load and the disk and network speeds are averages over the last two
 seconds, so the numbers update twice a second and change smoothly.
 
+Drive temperatures are the exception. The daemon reads them every two
+seconds.
+
 The disk and network speeds only count real hardware, so the daemon
 never counts the same data twice:
 
