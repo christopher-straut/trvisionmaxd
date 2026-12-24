@@ -456,14 +456,73 @@ static const double kAanScale[8] = {
 /* A block as 64 floats, aligned so half-rows load as v4f. */
 typedef struct { float f[64] __attribute__((aligned(16))); } blk64;
 
+/* Four 32-bit integer lanes: what a v4f comparison yields (-1 where true,
+ * 0 where false), and the target of a float -> int conversion. */
+typedef int32_t v4si __attribute__((vector_size(16)));
+
+/* Per lane: a where the mask lane is -1, b where the mask lane is 0. */
+static inline v4f v4f_select(v4si mask, v4f a, v4f b)
+{
+    return (v4f)(((v4si)a & mask) | ((v4si)b & ~mask));
+}
+
+/* Round each lane half away from zero and clamp to +-1023, then cut the
+ * fraction off, as a quantized coefficient needs. 8-bit baseline
+ * magnitudes never get near +-1023; the clamp keeps a pathological block
+ * encodable. */
+static inline v4si v4f_round_coef(v4f v)
+{
+    const v4f zero = { 0.0f, 0.0f, 0.0f, 0.0f };
+    const v4f half = { 0.5f, 0.5f, 0.5f, 0.5f };
+    const v4f top  = { 1023.0f, 1023.0f, 1023.0f, 1023.0f };
+    v += v4f_select(v >= zero, half, -half);
+    v = v4f_select(v > top, top, v4f_select(v < -top, -top, v));
+    return __builtin_convertvector(v, v4si);
+}
+
+/* Store four coefficient lanes as JCOEFs (16-bit). */
+static inline void v4si_store_coef(JCOEF *coef, v4si v)
+{
+    typedef JCOEF v4coef __attribute__((vector_size(4 * sizeof(JCOEF))));
+    const v4coef c = __builtin_convertvector(v, v4coef);
+    memcpy(coef, &c, sizeof c);
+}
+
+/* Transpose the 4x4 block whose rows start at a, a + 8, a + 16, a + 24
+ * into the rows at b, b + 8, ... (a and b may be the same block). */
+static inline void transpose4(float *a, float *b)
+{
+    v4f r0, r1, r2, r3;
+    memcpy(&r0, a, sizeof r0);
+    memcpy(&r1, a + 8, sizeof r1);
+    memcpy(&r2, a + 16, sizeof r2);
+    memcpy(&r3, a + 24, sizeof r3);
+    const v4f t0 = __builtin_shufflevector(r0, r1, 0, 4, 1, 5);
+    const v4f t1 = __builtin_shufflevector(r0, r1, 2, 6, 3, 7);
+    const v4f t2 = __builtin_shufflevector(r2, r3, 0, 4, 1, 5);
+    const v4f t3 = __builtin_shufflevector(r2, r3, 2, 6, 3, 7);
+    r0 = __builtin_shufflevector(t0, t2, 0, 1, 4, 5);
+    r1 = __builtin_shufflevector(t0, t2, 2, 3, 6, 7);
+    r2 = __builtin_shufflevector(t1, t3, 0, 1, 4, 5);
+    r3 = __builtin_shufflevector(t1, t3, 2, 3, 6, 7);
+    memcpy(b, &r0, sizeof r0);
+    memcpy(b + 8, &r1, sizeof r1);
+    memcpy(b + 16, &r2, sizeof r2);
+    memcpy(b + 24, &r3, sizeof r3);
+}
+
+/* Transpose an 8x8 block in place, as four 4x4 transposes: the two
+ * quarters on the diagonal turn in place, and the other two turn and
+ * swap. */
 static void transpose8(blk64 *b)
 {
-    for (int r = 0; r < 8; r++)
-        for (int c = r + 1; c < 8; c++) {
-            const float t = b->f[r * 8 + c];
-            b->f[r * 8 + c] = b->f[c * 8 + r];
-            b->f[c * 8 + r] = t;
-        }
+    blk64 t;
+    transpose4(b->f, b->f);                    /* top left     */
+    transpose4(b->f + 36, b->f + 36);          /* bottom right */
+    transpose4(b->f + 4, t.f);                 /* top right    */
+    transpose4(b->f + 32, b->f + 4);           /* bottom left -> top right */
+    for (int r = 0; r < 4; r++)
+        memcpy(b->f + 32 + r * 8, t.f + r * 8, 4 * sizeof(float));
 }
 
 /* 1-D forward AAN over the 8 rows (jfdctflt.c). */
@@ -581,18 +640,15 @@ static void block_fdct_raw(blk64 *b)
     transpose8(b);
 }
 
-/* AAN-domain coefficients -> quantized coefficients. */
+/* AAN-domain coefficients -> quantized coefficients, four at a time. */
 static void block_quantize(const blk64 *raw, const struct aan_tables *t,
                            JCOEF *coef)
 {
-    for (int i = 0; i < 64; i++) {
-        float v = raw->f[i] * t->quant[i];
-        /* Round half away from zero, branch-free (vectorizes; lrintf is a
-         * libm call). 8-bit baseline magnitudes never get near +-1023;
-         * clamp anyway so a pathological block can't be unencodable. */
-        v += (v >= 0.0f) ? 0.5f : -0.5f;
-        v = v > 1023.0f ? 1023.0f : (v < -1023.0f ? -1023.0f : v);
-        coef[i] = (JCOEF)(int)v;
+    for (int i = 0; i < 64; i += 4) {
+        v4f v, q;
+        memcpy(&v, raw->f + i, sizeof v);
+        memcpy(&q, t->quant + i, sizeof q);
+        v4si_store_coef(coef + i, v4f_round_coef(v * q));
     }
 }
 
@@ -810,15 +866,18 @@ static void splice_blend(JCOEF *coef, const struct aan_tables *t,
 static void splice_uniform(JCOEF *coef, const struct aan_tables *t,
                            float bias, float a)
 {
-    for (int i = 0; i < 64; i++) {
-        if (coef[i] == 0 && i > 0)
-            continue;                 /* a zero AC coefficient stays zero */
-        float v = a * (float)coef[i];
-        if (i == 0)
-            v += 64.0f * bias * t->quant[0];
-        v += (v >= 0.0f) ? 0.5f : -0.5f;
-        v = v > 1023.0f ? 1023.0f : (v < -1023.0f ? -1023.0f : v);
-        coef[i] = (JCOEF)(int)v;
+    typedef JCOEF v4coef __attribute__((vector_size(4 * sizeof(JCOEF))));
+    const v4f va = { a, a, a, a };
+    /* Only the DC term (lane 0 of the first four) takes the bias. A zero
+     * AC coefficient stays zero: 0 * a rounds back to 0. */
+    v4f dc = { 64.0f * bias * t->quant[0], 0.0f, 0.0f, 0.0f };
+    for (int i = 0; i < 64; i += 4) {
+        v4coef c;
+        memcpy(&c, coef + i, sizeof c);
+        const v4f v = va * __builtin_convertvector(
+                               __builtin_convertvector(c, v4si), v4f) + dc;
+        v4si_store_coef(coef + i, v4f_round_coef(v));
+        dc = (v4f){ 0.0f, 0.0f, 0.0f, 0.0f };
     }
 }
 
@@ -1265,6 +1324,35 @@ static inline int bs_encode_dc(struct bs_writer *w, const struct bs_huff *dc,
     return 0;
 }
 
+/* Bit k of the result is set where zz[k] is not zero. */
+static inline uint64_t bs_nonzero_mask(const int16_t zz[64])
+{
+    uint64_t nz = 0;
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    /* Eight coefficients at a time: compare them all to zero, narrow each
+     * answer to one byte (0xFF or 0), and read the eight bytes as one
+     * number whose lowest byte is the first coefficient. Keeping bit i of
+     * byte i and multiplying by 0x0101010101010101 adds the eight bytes
+     * up in the top byte, which then has bit i set for coefficient i. */
+    typedef int16_t v8hi __attribute__((vector_size(16)));
+    typedef int8_t  v8qi __attribute__((vector_size(8)));
+    const v8hi zero = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    for (int g = 0; g < 8; g++) {
+        v8hi v;
+        memcpy(&v, zz + g * 8, sizeof v);
+        const v8qi ne = __builtin_convertvector(v != zero, v8qi);
+        uint64_t x;
+        memcpy(&x, &ne, sizeof x);
+        nz |= (((x & 0x8040201008040201ull) * 0x0101010101010101ull) >> 56)
+              << (g * 8);
+    }
+#else
+    for (int k = 0; k < 64; k++)
+        nz |= (uint64_t)(zz[k] != 0) << k;
+#endif
+    return nz;
+}
+
 /* Encode one natural-order block. Returns 0, or -1 if a symbol has no
  * code in the frame's tables. A bitmask of the nonzero coefficients lets
  * the loop jump from one nonzero coefficient to the next. */
@@ -1275,11 +1363,9 @@ static int bs_encode_block(struct bs_writer *w, const struct bs_huff *dc,
     if (bs_encode_dc(w, dc, pred, blk[0]) != 0)
         return -1;
     int16_t zz[64];
-    uint64_t nz = 0;
-    for (int k = 1; k < 64; k++) {
+    for (int k = 0; k < 64; k++)
         zz[k] = blk[kZigzag[k]];
-        nz |= (uint64_t)(zz[k] != 0) << k;
-    }
+    uint64_t nz = bs_nonzero_mask(zz) & ~(uint64_t)1;   /* the AC terms */
     int last = 0;
     while (nz) {
         const int k = __builtin_ctzll(nz);
