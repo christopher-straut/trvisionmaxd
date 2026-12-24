@@ -106,6 +106,25 @@ int  trvm_jpeg_splice(const uint8_t *jpeg, size_t jpeg_len,
                       uint8_t **out, size_t *out_len);
 
 /*
+ * Encoder for a still theme's pictures, which change a little at a time.
+ * It keeps the last JPEG and re-encodes only the parts of the picture
+ * that differ from the picture before (jpeg.c explains how). A picture
+ * with no change costs one pass over its pixels and no encoding.
+ *
+ * trvm_still_encode takes an upright 480x854 RGB portrait, like
+ * trvm_jpeg_encode_portrait_capped, and returns 0 with *jpeg / *jpeg_len
+ * pointing at the encoder's own JPEG of that picture. The bytes stay
+ * valid until the next call or trvm_still_close. Returns -1 if the
+ * picture can't be encoded. The JPEG has the layout of a cached video
+ * frame (restart markers every TRVM_JPEG_RESTART_MCUS MCUs).
+ */
+struct trvm_still;
+int  trvm_still_open(struct trvm_still **out);
+void trvm_still_close(struct trvm_still *s);
+int  trvm_still_encode(struct trvm_still *s, const uint8_t *portrait,
+                       const uint8_t **jpeg, size_t *jpeg_len);
+
+/*
  * Write an RGB image (w x h, row-major) to `path` as a JPEG at `quality`.
  * Returns 0, or -1 on an I/O or encoder error.
  */

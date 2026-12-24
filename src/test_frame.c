@@ -2491,6 +2491,107 @@ out:
     free(wb);
 }
 
+/* The still-frame encoder re-encodes only the parts of a picture that
+ * changed. Whatever route a picture takes (first encode, no change, a
+ * small patch, a long chain of patches, a full re-encode), the JPEG must
+ * decode as close to the picture as a fresh full encode does. */
+static void still_check(struct trvm_still *st, const uint8_t *portrait,
+                        const char *what)
+{
+    const size_t n = (size_t)TRVM_WIRE_W * TRVM_WIRE_H * 3;
+    uint8_t *src = malloc(n), *got = malloc(n), *ref = malloc(n);
+    const uint8_t *jpeg = NULL;
+    uint8_t *fresh = NULL;
+    size_t len = 0, flen = 0;
+    int ok = src && got && ref &&
+             trvm_still_encode(st, portrait, &jpeg, &len) == 0 &&
+             trvm_jpeg_encode_video_frame(portrait, &fresh, &flen) == 0 &&
+             trvm_jpeg_decode_wire(jpeg, len, got) == 0 &&
+             trvm_jpeg_decode_wire(fresh, flen, ref) == 0;
+    double d = 0.0;
+    if (ok) {
+        /* wire (row y, col x) == portrait (row 853 - x, col y) */
+        for (int y = 0; y < TRVM_WIRE_H; y++)
+            for (int x = 0; x < TRVM_WIRE_W; x++)
+                memcpy(src + ((size_t)y * TRVM_WIRE_W + x) * 3,
+                       portrait + ((size_t)(PH - 1 - x) * PW + y) * 3, 3);
+        d = psnr(got, src, n) - psnr(ref, src, n);
+        ok = d > -0.3;
+    }
+    char msg[128];
+    snprintf(msg, sizeof msg, "still encoder: %s decodes as well as a "
+             "full encode (%+.2f dB)", what, d);
+    CHECK(ok, msg);
+    free(src);
+    free(got);
+    free(ref);
+    free(fresh);
+}
+
+static void test_still_encoder(void)
+{
+    uint8_t *p = malloc((size_t)PW * PH * 3);
+    struct trvm_still *st = NULL;
+    if (!p || trvm_still_open(&st) != 0) {
+        g_failures++;
+        free(p);
+        return;
+    }
+    /* A detailed picture: smooth gradients plus fine texture. */
+    for (int y = 0; y < PH; y++)
+        for (int x = 0; x < PW; x++)
+            px_put(p, PW, x, y, (uint8_t)(x / 2 + (y & 15) * 4),
+                   (uint8_t)(y * 255 / PH), (uint8_t)((x * y) >> 6));
+    still_check(st, p, "the first picture");
+
+    /* The same picture again: the same JPEG, with no work done. */
+    const uint8_t *j1 = NULL, *j2 = NULL;
+    size_t l1 = 0, l2 = 0;
+    CHECK(trvm_still_encode(st, p, &j1, &l1) == 0 &&
+          trvm_still_encode(st, p, &j2, &l2) == 0 && j1 == j2 && l1 == l2,
+          "still encoder: an unchanged picture keeps its JPEG");
+
+    /* A small change, like a digit of a clock. */
+    for (int y = 400; y < 430; y++)
+        for (int x = 200; x < 240; x++)
+            px_put(p, PW, x, y, 250, 250, 250);
+    still_check(st, p, "a small change");
+
+    /* Changes at all four edges, where the picture's last MCU column is
+     * narrower than the others (portrait rows 0 to 5). */
+    for (int i = 0; i < 12; i++) {
+        px_put(p, PW, 100 + i, 0, 255, 0, 0);
+        px_put(p, PW, 100 + i, PH - 1, 0, 255, 0);
+        px_put(p, PW, 0, 300 + i, 0, 0, 255);
+        px_put(p, PW, PW - 1, 300 + i, 255, 255, 0);
+    }
+    still_check(st, p, "a change at each edge");
+
+    /* A long run of small changes, each patched onto the one before. */
+    for (int step = 0; step < 60; step++) {
+        const int bx = (step * 37) % (PW - 30), by = (step * 101) % (PH - 20);
+        for (int y = by; y < by + 20; y++)
+            for (int x = bx; x < bx + 30; x++)
+                px_put(p, PW, x, y, (uint8_t)(step * 4), (uint8_t)(255 - step),
+                       (uint8_t)(x + y));
+        const uint8_t *j = NULL;
+        size_t l = 0;
+        if (step < 59 && trvm_still_encode(st, p, &j, &l) != 0) {
+            CHECK(0, "still encoder: a patch in a long run encodes");
+            break;
+        }
+    }
+    still_check(st, p, "the 60th patch in a row");
+
+    /* A change to most of the picture: a full encode again. */
+    for (size_t i = 0; i < (size_t)PW * PH * 3; i++)
+        p[i] = (uint8_t)(255 - p[i]);
+    still_check(st, p, "a picture that changed all over");
+
+    trvm_still_close(st);
+    free(p);
+}
+
 static void test_splice_bitstream(void)
 {
     const size_t n = (size_t)TRVM_WIRE_W * TRVM_WIRE_H * 3;
@@ -3083,6 +3184,7 @@ int main(void)
     test_splice();
     test_splice_bitstream();
     test_overlay_incremental();
+    test_still_encoder();
     test_fractional_boxes();
     test_font_find();
     test_video_cache_limit();
