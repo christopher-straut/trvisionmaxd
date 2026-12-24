@@ -775,6 +775,8 @@ struct trvm_sampler {
     unsigned want;      /* TRVM_SRC_* bits: the sources each poll reads */
     struct hwmon_adapters hw;   /* the hwmon adapters, as last listed */
     double hw_listed_at;        /* mono_s() of that listing; 0 = never */
+    struct trvm_hwmon_info drives;  /* the drive temperatures last read */
+    double drives_read_at;          /* mono_s() of that reading; 0 = never */
     int    gpu_wanted;  /* trvm_sampler_use_gpu called: NVML loaded */
     double gpu_retry_gap; /* seconds between tries at loading NVML again;
                            * 0 = no more tries (loaded, or no library) */
@@ -795,6 +797,14 @@ struct trvm_sampler {
  * GPU that is plugged in while the daemon runs shows up after at most
  * this long. */
 #define HWMON_RELIST_S 10.0
+
+/* How often the drive temperatures are read. Every other reading is a
+ * file the kernel answers from memory, but a drive's temperature is a
+ * command to the drive itself: about 5 ms each on an NVMe drive, and a
+ * reason for the drive to stay out of its idle states. A drive warms up
+ * over many seconds, so the sampler asks each drive once in this many
+ * seconds and repeats the answer in the polls between. */
+#define DRIVE_TEMP_PERIOD_S 2.0
 
 /* Shortest window a rate is computed over. A poll closer than this to
  * every reading held (e.g. the daemon's priming poll right after init)
@@ -1007,7 +1017,23 @@ void trvm_sampler_poll(struct trvm_sampler *s, struct trvm_snap *snap)
         hwmon_find_adapters("/sys/class/hwmon", &s->hw);
         s->hw_listed_at = now.t;
     }
-    hwmon_read("/sys/class/hwmon", &s->hw, s->want, &hw);
+    /* Drive temperatures: a fresh reading when one is due, else the last
+     * one again. (The 0.05 s of slack lets every fourth poll of the
+     * daemon, half a second apart, count as two seconds.) */
+    const int want_drives = (s->want & TRVM_SRC_DISK_TEMP) != 0;
+    const int drives_due = s->drives_read_at == 0.0 ||
+        now.t - s->drives_read_at >= DRIVE_TEMP_PERIOD_S - 0.05;
+    hwmon_read("/sys/class/hwmon", &s->hw,
+               drives_due ? s->want : s->want & ~TRVM_SRC_DISK_TEMP, &hw);
+    if (want_drives && drives_due) {
+        s->drives = hw;
+        s->drives_read_at = now.t;
+    } else if (want_drives) {
+        hw.have_disk_temp = s->drives.have_disk_temp;
+        hw.disk_temp_c = s->drives.disk_temp_c;
+        hw.n_drives = s->drives.n_drives;
+        memcpy(hw.drives, s->drives.drives, sizeof hw.drives);
+    }
     snap->cpu_temp_c = hw.cpu_temp_c;
     snap->have_cpu_temp = hw.have_cpu_temp;
     snap->cpu_temp_max_c = hw.cpu_temp_max_c;
