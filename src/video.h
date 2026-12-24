@@ -53,6 +53,13 @@ size_t trvm_video_cache_limit_for(unsigned long long total_kb,
 /* The cache limit right now, from /proc/meminfo. */
 size_t trvm_video_cache_limit(void);
 
+/* A rotation in degrees, as ffmpeg reads the angle from a clip's display
+ * matrix (anywhere in [-180, 180], so a half turn can be 180 or -180),
+ * as one of the four tags the engine turns frames by: 0, 90, 180 or -90.
+ * An angle more than a degree away from a quarter turn gives 0 (the
+ * frame is left as stored). Pure, for the tests. */
+int trvm_video_rotation_tag(double degrees);
+
 /* One open, looping background clip. trvm_video_open fills the struct
  * and trvm_video_close releases the struct; the members are internal. */
 struct trvm_video {

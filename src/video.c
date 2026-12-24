@@ -142,15 +142,31 @@ static void errstr(char *buf, size_t len, int rc)
     snprintf(buf, len, "%s", av_err2str(rc));
 }
 
+int trvm_video_rotation_tag(double degrees)
+{
+    if (!isfinite(degrees))
+        return 0;
+    const long turns = lround(degrees / 90.0);
+    if (fabs(degrees - (double)turns * 90.0) > 1.0)
+        return 0;                  /* not a quarter turn: leave as is */
+    switch (((turns % 4) + 4) % 4) {
+    case 1:  return 90;
+    case 2:  return 180;
+    case 3:  return -90;
+    default: return 0;
+    }
+}
+
 /*
  * CCW rotation tag in degrees (0, +90, 180, -90) taken from the frame's
  * AV_FRAME_DATA_DISPLAYMATRIX side data. Returns 0 when the frame carries
  * no display matrix, the matrix is truncated, or av_display_rotation_get
- * reports NaN (singular matrix / no info).
+ * reports NaN (singular matrix / no info). av_display_rotation_get
+ * answers anywhere in [-180, 180] (a half turn comes back as -180), so
+ * the answer goes through trvm_video_rotation_tag.
  */
 static int display_matrix_angle(const AVFrame *frm)
 {
-    double rot;
     int i;
 
     for (i = 0; i < frm->nb_side_data; i++) {
@@ -158,10 +174,8 @@ static int display_matrix_angle(const AVFrame *frm)
         if (sd->type != AV_FRAME_DATA_DISPLAYMATRIX ||
             sd->size < 36)
             continue;
-        rot = av_display_rotation_get((const int32_t *)sd->data);
-        if (isnan(rot))
-            return 0;
-        return (int)lround(rot);
+        return trvm_video_rotation_tag(
+            av_display_rotation_get((const int32_t *)sd->data));
     }
     return 0;
 }
@@ -195,7 +209,7 @@ static void orient_rgb(uint8_t *dst, const uint8_t *src,
                        src + ((size_t)(H - 1 - r) * W +
                               (W - 1 - c)) * 3,
                        3);
-    } else { /* tag == -90 */
+    } else { /* tag == -90 (trvm_video_rotation_tag gives nothing else) */
         for (int r = 0; r < W; r++)
             for (int c = 0; c < H; c++)
                 memcpy(dst + ((size_t)r * H + c) * 3,

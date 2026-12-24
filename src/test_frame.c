@@ -1905,6 +1905,27 @@ static void test_jpeg_exif_orientation(void)
     }
 }
 
+/* A clip's rotation angle becomes one of the four turns the engine does.
+ * ffmpeg reports a half turn as -180, which once fell through to the
+ * quarter-turn code and scrambled the picture. */
+static void test_video_rotation_tag(void)
+{
+    static const struct { double deg; int tag; } cases[] = {
+        { 0, 0 }, { 90, 90 }, { -90, -90 }, { 180, 180 }, { -180, 180 },
+        { 270, -90 }, { -270, 90 }, { 360, 0 }, { 89.6, 90 },
+        { -179.5, 180 }, { 45, 0 }, { 100, 0 }, { NAN, 0 },
+    };
+    int ok = 1;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+        if (trvm_video_rotation_tag(cases[i].deg) != cases[i].tag) {
+            fprintf(stdout, "      angle %g gave %d, expected %d\n",
+                    cases[i].deg, trvm_video_rotation_tag(cases[i].deg),
+                    cases[i].tag);
+            ok = 0;
+        }
+    CHECK(ok, "video: rotation angles map to 0, 90, 180 or -90");
+}
+
 static void test_font_find(void)
 {
     char path[PATH_MAX], dir[PATH_MAX], file[PATH_MAX + 16];
@@ -2783,6 +2804,7 @@ int main(void)
     test_fractional_boxes();
     test_font_find();
     test_video_cache_limit();
+    test_video_rotation_tag();
     test_jpeg_exif_orientation();
     test_field_gib_names();
     test_splice_opaque_color();
