@@ -28,8 +28,8 @@ identify the hardware it works with.**
     CPU core.
   - A theme with an animated background and no widgets also uses under
     half a percent of one CPU core.
-  - A theme with an animated background and overlaid widgets uses 4 to
-    8 percent of one CPU core, though this burden can be reduced by
+  - A theme with an animated background and overlaid widgets uses 2 to
+    5 percent of one CPU core, though this burden can be reduced by
     lowering the theme's frame rate with its `fps` setting.
 - **No babysitting needed.** The program starts when the computer
   boots, waits for the cooler if the cooler isn't connected yet, and
@@ -270,7 +270,7 @@ measured on an AMD Ryzen 9 5900XT:
   uses under half a percent of one CPU core.
 - **Animated background with widgets.** The program writes the widgets
   into each stored frame before sending the frame. The program changes
-  only the parts of the frame under the widgets. An animated theme with widgets uses 4 to 8 percent of
+  only the parts of the frame under the widgets. An animated theme with widgets uses 2 to 5 percent of
   one CPU core, depending on how much of the screen the widgets cover.
   The program does this for every frame, so a lower frame rate uses less
   CPU. A theme's `fps` setting controls the frame rate.
