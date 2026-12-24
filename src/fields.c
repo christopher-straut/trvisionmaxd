@@ -448,6 +448,45 @@ static void amd_pci_address(const char *root, const char *hwmon,
         memcpy(out, base, len + 1);
 }
 
+/* The adapters of a hwmon tree that a scan reads, in hwmon order, each
+ * with the kind its `name` file gives. Finding them means listing the
+ * folder and opening every adapter's `name`, which costs about as much
+ * as reading the sensors, and the answer only changes when hardware
+ * comes or goes. So the sampler keeps the list for a while (see
+ * HWMON_RELIST_S) and reads only the sensors on each poll. */
+enum { HW_CPU = 1, HW_DRIVE, HW_AMDGPU };
+struct hwmon_adapters {
+    int     n;
+    char    dir[32][64];
+    uint8_t kind[32];
+};
+
+static void hwmon_find_adapters(const char *root, struct hwmon_adapters *a)
+{
+    char names[32][64];
+    const int n = hwmon_list(root, names);
+    a->n = 0;
+    for (int i = 0; i < n; i++) {
+        char adapter[64];
+        int kind = 0;
+        if (!hwmon_name_at(root, names[i], adapter, sizeof adapter))
+            continue;
+        if (!strcmp(adapter, "k10temp") || !strcmp(adapter, "coretemp"))
+            kind = HW_CPU;
+        else if (!strcmp(adapter, "nvme") || !strcmp(adapter, "drivetemp"))
+            kind = HW_DRIVE;
+        else if (!strcmp(adapter, "amdgpu"))
+            kind = HW_AMDGPU;
+        else
+            continue;   /* jc42 (RAM), hidpp_battery, unknown: ignored */
+        memcpy(a->dir[a->n], names[i], sizeof a->dir[0]);
+        a->kind[a->n++] = (uint8_t)kind;
+    }
+}
+
+static void hwmon_read(const char *root, const struct hwmon_adapters *a,
+                       unsigned sources, struct trvm_hwmon_info *out);
+
 void trvm_hwmon_scan(const char *root, struct trvm_hwmon_info *out)
 {
     trvm_hwmon_scan_for(root, TRVM_SRC_ALL, out);
@@ -456,22 +495,25 @@ void trvm_hwmon_scan(const char *root, struct trvm_hwmon_info *out)
 void trvm_hwmon_scan_for(const char *root, unsigned sources,
                          struct trvm_hwmon_info *out)
 {
+    struct hwmon_adapters a = { 0 };
+    if (sources & (TRVM_SRC_CPU_TEMP | TRVM_SRC_DISK_TEMP | TRVM_SRC_GPU))
+        hwmon_find_adapters(root, &a);
+    hwmon_read(root, &a, sources, out);
+}
+
+/* Read the sensors of the listed adapters that feed `sources`. An adapter
+ * that has gone since the list was made reads as absent. */
+static void hwmon_read(const char *root, const struct hwmon_adapters *a,
+                       unsigned sources, struct trvm_hwmon_info *out)
+{
     memset(out, 0, sizeof *out);
     out->amd_main = -1;
-    if (!(sources & (TRVM_SRC_CPU_TEMP | TRVM_SRC_DISK_TEMP | TRVM_SRC_GPU)))
-        return;
     char  *amd_pci[TRVM_MAX_GPUS] = { 0 };
     double amd_total[TRVM_MAX_GPUS];
 
-    char names[32][64];
-    int n = hwmon_list(root, names);
-
-    for (int i = 0; i < n; i++) {
-        char adapter[64];
-        if (!hwmon_name_at(root, names[i], adapter, sizeof adapter))
-            continue;
-
-        if (!strcmp(adapter, "k10temp") || !strcmp(adapter, "coretemp")) {
+    const char (*names)[64] = a->dir;
+    for (int i = 0; i < a->n; i++) {
+        if (a->kind[i] == HW_CPU) {
             if (!(sources & TRVM_SRC_CPU_TEMP))
                 continue;
             /* temp1 is the package (AMD Tctl, Intel "Package id N"); the
@@ -488,7 +530,7 @@ void trvm_hwmon_scan_for(const char *root, unsigned sources,
             if (!out->have_cpu_temp_max || mx > out->cpu_temp_max_c)
                 out->cpu_temp_max_c = mx;
             out->have_cpu_temp = out->have_cpu_temp_max = 1;
-        } else if (!strcmp(adapter, "nvme") || !strcmp(adapter, "drivetemp")) {
+        } else if (a->kind[i] == HW_DRIVE) {
             if (!(sources & TRVM_SRC_DISK_TEMP))
                 continue;
             /* One adapter per drive (NVMe, or SATA with the drivetemp
@@ -507,7 +549,7 @@ void trvm_hwmon_scan_for(const char *root, unsigned sources,
                 dt->temp_c = t1;
                 out->n_drives++;
             }
-        } else if (!strcmp(adapter, "amdgpu") && out->n_amd < TRVM_MAX_GPUS) {
+        } else if (a->kind[i] == HW_AMDGPU && out->n_amd < TRVM_MAX_GPUS) {
             if (!(sources & TRVM_SRC_GPU))
                 continue;
             /* AMD GPU: temp1 is the edge temperature; load and VRAM are
@@ -544,7 +586,6 @@ void trvm_hwmon_scan_for(const char *root, unsigned sources,
             amd_total[out->n_amd] = (double)total;
             out->n_amd++;
         }
-        /* jc42 (RAM), hidpp_battery, unknown adapters: ignored */
     }
 
     /* Number AMD cards by PCI address (stable across boots), then pick
@@ -732,6 +773,8 @@ struct trvm_sampler {
     int    count;       /* readings held (<= COUNTER_RING) */
     unsigned long seq;  /* polls so far (stamped into each snapshot) */
     unsigned want;      /* TRVM_SRC_* bits: the sources each poll reads */
+    struct hwmon_adapters hw;   /* the hwmon adapters, as last listed */
+    double hw_listed_at;        /* mono_s() of that listing; 0 = never */
     int    gpu_wanted;  /* trvm_sampler_use_gpu called: NVML loaded */
     double gpu_retry_gap; /* seconds between tries at loading NVML again;
                            * 0 = no more tries (loaded, or no library) */
@@ -747,6 +790,11 @@ struct trvm_sampler {
  * try loads and unloads the library, so the tries are kept sparse). */
 #define GPU_RETRY_FIRST_S 2.0
 #define GPU_RETRY_MAX_S   60.0
+
+/* How long the sampler trusts its list of hwmon adapters. A drive or a
+ * GPU that is plugged in while the daemon runs shows up after at most
+ * this long. */
+#define HWMON_RELIST_S 10.0
 
 /* Shortest window a rate is computed over. A poll closer than this to
  * every reading held (e.g. the daemon's priming poll right after init)
@@ -954,7 +1002,12 @@ void trvm_sampler_poll(struct trvm_sampler *s, struct trvm_snap *snap)
 
     /* hwmon: CPU temps (k10temp / coretemp), hottest drive, amdgpu */
     struct trvm_hwmon_info hw;
-    trvm_hwmon_scan_for("/sys/class/hwmon", s->want, &hw);
+    if ((s->want & (TRVM_SRC_CPU_TEMP | TRVM_SRC_DISK_TEMP | TRVM_SRC_GPU)) &&
+        (s->hw_listed_at == 0.0 || now.t - s->hw_listed_at >= HWMON_RELIST_S)) {
+        hwmon_find_adapters("/sys/class/hwmon", &s->hw);
+        s->hw_listed_at = now.t;
+    }
+    hwmon_read("/sys/class/hwmon", &s->hw, s->want, &hw);
     snap->cpu_temp_c = hw.cpu_temp_c;
     snap->have_cpu_temp = hw.have_cpu_temp;
     snap->cpu_temp_max_c = hw.cpu_temp_max_c;
