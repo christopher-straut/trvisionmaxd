@@ -108,6 +108,12 @@ struct trvm_video_ctx {
     double          prog_total;  /* bounded playtime being cached (s), 0 = unknown */
     double          prog_base;   /* playtime of the segments already cached (s)    */
     double          start_s;   /* stream start_time, seconds (pts of t=0) */
+    double          frame_s;   /* one frame at the clip's own rate, seconds:
+                                * stands in for a frame length the file
+                                * doesn't give */
+    double          next_s;    /* where the next frame belongs if that frame
+                                * carries no timestamp: the end of the frame
+                                * before. NAN when unknown (after a seek) */
 };
 
 /*
@@ -525,14 +531,23 @@ static int cache_segment(struct trvm_video_ctx *v,
             errstr(err, err_len, dr);
             return TRVM_ERR_VIDEO;
         }
-        if (v->frame->pts == AV_NOPTS_VALUE) {
-            av_frame_unref(v->frame);
+        /* The frame's time: its pts, else ffmpeg's best guess (frames
+         * of an AVI with B-frames carry only a dts), else the end of the
+         * frame before (a raw H.264 stream carries no times at all).
+         * Seconds from the start of the stream (clip times are relative
+         * to the stream's start, whatever the container's first pts is). */
+        int64_t ts = v->frame->pts;
+        if (ts == AV_NOPTS_VALUE)
+            ts = v->frame->best_effort_timestamp;
+        if (ts == AV_NOPTS_VALUE && isnan(v->next_s)) {
+            av_frame_unref(v->frame);   /* no way to place this frame */
             continue;
         }
-        /* Seconds from the start of the stream (clip times are
-         * relative to the stream's start, whatever the container's
-         * first pts is). */
-        const double pts_s = av_q2d(tb) * v->frame->pts - v->start_s;
+        const double pts_s = (ts != AV_NOPTS_VALUE)
+            ? av_q2d(tb) * (double)ts - v->start_s : v->next_s;
+        const double len_s = v->frame->duration > 0
+            ? av_q2d(tb) * (double)v->frame->duration : v->frame_s;
+        v->next_s = pts_s + len_s;
         if (v->progress) {
             double done = pts_s - start_s;
             if (done < 0) done = 0;
@@ -639,6 +654,7 @@ static int cache_all_frames(struct trvm_video_ctx *v,
             }
             avcodec_flush_buffers(v->dec);
             v->draining = 0;   /* the decoder takes packets again */
+            v->next_s = NAN;   /* where the seek landed isn't known */
         }
         size_t stored = 0;
         size_t dropped = 0;
@@ -879,6 +895,7 @@ int trvm_video_open(const char *path,
     if (fps.num <= 0 || fps.den <= 0)
         fps = (AVRational){ TRVM_VIDEO_MAX_FPS, 1 };
     double src_fps = (double)fps.num / fps.den;
+    ctx->frame_s = 1.0 / src_fps;
 
     /* Present at min(clip rate, target, cap). A target above the clip's
      * rate just plays at the clip's rate. */
