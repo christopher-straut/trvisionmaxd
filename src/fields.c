@@ -450,8 +450,16 @@ static void amd_pci_address(const char *root, const char *hwmon,
 
 void trvm_hwmon_scan(const char *root, struct trvm_hwmon_info *out)
 {
+    trvm_hwmon_scan_for(root, TRVM_SRC_ALL, out);
+}
+
+void trvm_hwmon_scan_for(const char *root, unsigned sources,
+                         struct trvm_hwmon_info *out)
+{
     memset(out, 0, sizeof *out);
     out->amd_main = -1;
+    if (!(sources & (TRVM_SRC_CPU_TEMP | TRVM_SRC_DISK_TEMP | TRVM_SRC_GPU)))
+        return;
     char  *amd_pci[TRVM_MAX_GPUS] = { 0 };
     double amd_total[TRVM_MAX_GPUS];
 
@@ -464,6 +472,8 @@ void trvm_hwmon_scan(const char *root, struct trvm_hwmon_info *out)
             continue;
 
         if (!strcmp(adapter, "k10temp") || !strcmp(adapter, "coretemp")) {
+            if (!(sources & TRVM_SRC_CPU_TEMP))
+                continue;
             /* temp1 is the package (AMD Tctl, Intel "Package id N"); the
              * rest are dies / cores, numbered differently per chip, so
              * the max covers every sensor. Several adapters (one per
@@ -479,6 +489,8 @@ void trvm_hwmon_scan(const char *root, struct trvm_hwmon_info *out)
                 out->cpu_temp_max_c = mx;
             out->have_cpu_temp = out->have_cpu_temp_max = 1;
         } else if (!strcmp(adapter, "nvme") || !strcmp(adapter, "drivetemp")) {
+            if (!(sources & TRVM_SRC_DISK_TEMP))
+                continue;
             /* One adapter per drive (NVMe, or SATA with the drivetemp
              * module); temp1 is the drive's own reading (NVMe calls the reading
              * "Composite"). The hottest drive is the one to watch. */
@@ -496,6 +508,8 @@ void trvm_hwmon_scan(const char *root, struct trvm_hwmon_info *out)
                 out->n_drives++;
             }
         } else if (!strcmp(adapter, "amdgpu") && out->n_amd < TRVM_MAX_GPUS) {
+            if (!(sources & TRVM_SRC_GPU))
+                continue;
             /* AMD GPU: temp1 is the edge temperature; load and VRAM are
              * in the PCI device the adapter links to. */
             struct trvm_gpu *g = &out->amd[out->n_amd];
@@ -717,6 +731,7 @@ struct trvm_sampler {
     int    head;        /* next slot to write   */
     int    count;       /* readings held (<= COUNTER_RING) */
     unsigned long seq;  /* polls so far (stamped into each snapshot) */
+    unsigned want;      /* TRVM_SRC_* bits: the sources each poll reads */
     int    gpu_wanted;  /* trvm_sampler_use_gpu called: NVML loaded */
     double gpu_retry_gap; /* seconds between tries at loading NVML again;
                            * 0 = no more tries (loaded, or no library) */
@@ -745,13 +760,14 @@ static double mono_s(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-static void read_counters(struct counters *c)
+static void read_counters(struct counters *c, unsigned want)
 {
     memset(c, 0, sizeof *c);
     c->t = mono_s();
-    c->have_cpu = cpu_sample(&c->idle, &c->total);
-    c->have_disk = diskstats_sample(&c->rd, &c->wr);
-    c->have_net = netdev_sample(&c->rx, &c->tx);
+    c->have_cpu = (want & TRVM_SRC_CPU) && cpu_sample(&c->idle, &c->total);
+    c->have_disk = (want & TRVM_SRC_DISK_IO) &&
+                   diskstats_sample(&c->rd, &c->wr);
+    c->have_net = (want & TRVM_SRC_NET) && netdev_sample(&c->rx, &c->tx);
 }
 
 static void push_counters(struct trvm_sampler *s, const struct counters *c)
@@ -787,10 +803,12 @@ int trvm_sampler_init(struct trvm_sampler **out)
     struct trvm_sampler *s = calloc(1, sizeof *s);
     if (!s) return TRVM_ERR_NO_MEM;
 
+    s->want = TRVM_SRC_ALL;
+
     /* The first reading: rates appear once a later poll is far enough
      * from that first reading. */
     struct counters c;
-    read_counters(&c);
+    read_counters(&c, s->want);
     push_counters(s, &c);
 
     *out = s;
@@ -805,6 +823,11 @@ void trvm_sampler_free(struct trvm_sampler *s)
         dlclose(s->nvml.handle);
     }
     free(s);
+}
+
+void trvm_sampler_want(struct trvm_sampler *s, unsigned sources)
+{
+    s->want = sources;
 }
 
 void trvm_sampler_use_gpu(struct trvm_sampler *s)
@@ -902,7 +925,7 @@ void trvm_sampler_poll(struct trvm_sampler *s, struct trvm_snap *snap)
      * so the numbers refresh every poll but are as steady as a 2 s
      * sample. */
     struct counters now;
-    read_counters(&now);
+    read_counters(&now, s->want);
     const struct counters *ref = rate_reference(s, now.t);
     if (ref)
         compute_rates(ref, &now, snap);
@@ -912,7 +935,7 @@ void trvm_sampler_poll(struct trvm_sampler *s, struct trvm_snap *snap)
 
     /* loadavg */
     double l1, l5, l15;
-    if (loadavg_sample(&l1, &l5, &l15)) {
+    if ((s->want & TRVM_SRC_LOAD) && loadavg_sample(&l1, &l5, &l15)) {
         snap->load1 = l1;
         snap->load5 = l5;
         snap->load15 = l15;
@@ -921,7 +944,7 @@ void trvm_sampler_poll(struct trvm_sampler *s, struct trvm_snap *snap)
 
     /* memory */
     double pct, fg, tg;
-    if (meminfo_sample(&pct, &fg, &tg)) {
+    if ((s->want & TRVM_SRC_MEM) && meminfo_sample(&pct, &fg, &tg)) {
         snap->mem_pct = pct;
         snap->mem_free_gb = fg;
         snap->mem_total_gb = tg;
@@ -931,7 +954,7 @@ void trvm_sampler_poll(struct trvm_sampler *s, struct trvm_snap *snap)
 
     /* hwmon: CPU temps (k10temp / coretemp), hottest drive, amdgpu */
     struct trvm_hwmon_info hw;
-    trvm_hwmon_scan("/sys/class/hwmon", &hw);
+    trvm_hwmon_scan_for("/sys/class/hwmon", s->want, &hw);
     snap->cpu_temp_c = hw.cpu_temp_c;
     snap->have_cpu_temp = hw.have_cpu_temp;
     snap->cpu_temp_max_c = hw.cpu_temp_max_c;
@@ -944,7 +967,7 @@ void trvm_sampler_poll(struct trvm_sampler *s, struct trvm_snap *snap)
     /* GPUs: every NVIDIA (NVML) and AMD (amdgpu) card; the main one
      * fills gpu.* (the first NVIDIA, else the AMD with the most VRAM). */
     struct trvm_gpu nv[TRVM_MAX_GPUS];
-    int n_nv = nvml_sample(&s->nvml, nv);
+    int n_nv = (s->want & TRVM_SRC_GPU) ? nvml_sample(&s->nvml, nv) : 0;
     trvm_gpus_merge(nv, n_nv, &hw, snap);
 
     /* uptime / wall clock (always present barring /proc oddities) */
@@ -1039,6 +1062,33 @@ static int gpu_field_name(const char *name, int *index, int *metric)
             return 1;
         }
     return 0;
+}
+
+unsigned trvm_field_sources(const char *name)
+{
+    if (!name || !name[0])
+        return 0;
+    if (!trvm_field_valid_name(name))
+        return TRVM_SRC_ALL;
+    if (!strcmp(name, "time") || !strcmp(name, "uptime"))
+        return 0;
+    if (!strcmp(name, "cpu.percent"))
+        return TRVM_SRC_CPU;
+    if (!strncmp(name, "cpu.load", 8))
+        return TRVM_SRC_LOAD;
+    if (!strncmp(name, "cpu.temp_", 9))
+        return TRVM_SRC_CPU_TEMP;
+    if (!strncmp(name, "mem.", 4))
+        return TRVM_SRC_MEM;
+    if (!strcmp(name, "disk.read_bps") || !strcmp(name, "disk.write_bps"))
+        return TRVM_SRC_DISK_IO;
+    if (!strncmp(name, "disk.", 5))
+        return TRVM_SRC_DISK_TEMP;       /* disk.temp_c, disk.<name>.temp_c */
+    if (!strncmp(name, "net.", 4))
+        return TRVM_SRC_NET;
+    if (!strncmp(name, "gpu.", 4))
+        return TRVM_SRC_GPU;             /* gpu.*, gpu.<N>.* */
+    return TRVM_SRC_ALL;
 }
 
 int trvm_field_valid_name(const char *name)

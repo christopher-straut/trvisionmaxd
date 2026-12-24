@@ -2816,6 +2816,81 @@ static void test_sampler_window(void)
     trvm_sampler_free(s);
 }
 
+/* The sampler reads only the sources it is told to: each field name maps
+ * to its source, a hwmon scan skips the adapters nobody asked for, and a
+ * poll leaves the fields of a skipped source absent. */
+static void test_sampler_sources(void)
+{
+    static const struct { const char *name; unsigned src; } map[] = {
+        { "cpu.percent", TRVM_SRC_CPU },
+        { "cpu.load1", TRVM_SRC_LOAD }, { "cpu.load15", TRVM_SRC_LOAD },
+        { "mem.percent", TRVM_SRC_MEM }, { "mem.free_gib", TRVM_SRC_MEM },
+        { "disk.read_bps", TRVM_SRC_DISK_IO },
+        { "disk.write_bps", TRVM_SRC_DISK_IO },
+        { "disk.temp_c", TRVM_SRC_DISK_TEMP },
+        { "disk.nvme0n1.temp_c", TRVM_SRC_DISK_TEMP },
+        { "net.rx_bps", TRVM_SRC_NET }, { "net.tx_bps", TRVM_SRC_NET },
+        { "cpu.temp_package_c", TRVM_SRC_CPU_TEMP },
+        { "cpu.temp_max_c", TRVM_SRC_CPU_TEMP },
+        { "gpu.percent", TRVM_SRC_GPU }, { "gpu.1.temp_c", TRVM_SRC_GPU },
+        { "time", 0 }, { "uptime", 0 }, { "", 0 },
+        { "no.such.field", TRVM_SRC_ALL },
+    };
+    int ok = 1;
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
+        if (trvm_field_sources(map[i].name) != map[i].src) {
+            fprintf(stdout, "      %s gave %#x, expected %#x\n", map[i].name,
+                    trvm_field_sources(map[i].name), map[i].src);
+            ok = 0;
+        }
+    CHECK(ok, "sources: every field name maps to the source it reads");
+
+    /* A hwmon tree with a CPU sensor and a drive. */
+    char root[PATH_MAX];
+    snprintf(root, sizeof root, "%s/hw-sources", tmp_root());
+    HW(root, "0", "name",        "k10temp\n");
+    HW(root, "0", "temp1_input", "47000\n");
+    HW(root, "1", "name",        "nvme\n");
+    HW(root, "1", "temp1_input", "39000\n");
+    struct trvm_hwmon_info info;
+    trvm_hwmon_scan_for(root, TRVM_SRC_CPU_TEMP, &info);
+    CHECK(info.have_cpu_temp && info.cpu_temp_c == 47.0 &&
+          !info.have_disk_temp && info.n_drives == 0,
+          "sources: a scan for the CPU temperature leaves the drives alone");
+    trvm_hwmon_scan_for(root, TRVM_SRC_DISK_TEMP, &info);
+    CHECK(!info.have_cpu_temp && info.have_disk_temp &&
+          info.disk_temp_c == 39.0,
+          "sources: a scan for drive temperatures leaves the CPU alone");
+    trvm_hwmon_scan_for(root, TRVM_SRC_MEM | TRVM_SRC_NET, &info);
+    CHECK(!info.have_cpu_temp && !info.have_disk_temp && info.amd_main == -1,
+          "sources: a scan for no hwmon source reads nothing");
+    trvm_hwmon_scan(root, &info);
+    CHECK(info.have_cpu_temp && info.have_disk_temp,
+          "sources: the plain scan still reads everything");
+
+    /* A sampler told to read memory only. */
+    struct trvm_sampler *s = NULL;
+    if (trvm_sampler_init(&s) != 0) {
+        CHECK(0, "sources: sampler init");
+        return;
+    }
+    trvm_sampler_want(s, TRVM_SRC_MEM);
+    struct trvm_snap snap;
+    usleep(600 * 1000);
+    trvm_sampler_poll(s, &snap);
+    CHECK(snap.have_mem_pct && !snap.have_cpu_pct && !snap.have_load1 &&
+          !snap.have_net_rbps && !snap.have_disk_rbps &&
+          !snap.have_cpu_temp && !snap.have_disk_temp && snap.n_drives == 0 &&
+          snap.n_gpus == 0 && snap.have_time,
+          "sources: a poll for memory alone has memory, the clock, "
+          "and nothing else");
+    trvm_sampler_want(s, TRVM_SRC_ALL);
+    trvm_sampler_poll(s, &snap);
+    CHECK(snap.have_load1 && snap.have_mem_pct,
+          "sources: asking for every source again brings the rest back");
+    trvm_sampler_free(s);
+}
+
 /* ------------------------------------------------------------------ */
 /* Theme features: graph, thresholds, opacity, size, fonts, video path   */
 /* ------------------------------------------------------------------ */
@@ -3194,6 +3269,7 @@ int main(void)
     test_field_gib_names();
     test_splice_opaque_color();
     test_sampler_window();
+    test_sampler_sources();
     test_theme_feature_parsing();
     test_render_features();
     test_ampm_small();

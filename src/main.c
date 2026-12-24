@@ -379,21 +379,30 @@ static int open_theme(const char *theme_spec, struct trvm_theme **th_out,
     return 0;
 }
 
+/* The sources the theme's widgets read (TRVM_SRC_* bits). */
+static unsigned theme_sources(const struct trvm_theme *th)
+{
+    unsigned sources = 0;
+    for (int i = 0; i < th->n_widgets; i++)
+        sources |= trvm_field_sources(th->widgets[i].field);
+    return sources;
+}
+
 /* Does any widget show a gpu.* field? Only then is NVIDIA's library
  * loaded (the library costs about 25 MB while loaded). */
 static int theme_uses_gpu(const struct trvm_theme *th)
 {
-    for (int i = 0; i < th->n_widgets; i++)
-        if (strncmp(th->widgets[i].field, "gpu.", 4) == 0)
-            return 1;
-    return 0;
+    return (theme_sources(th) & TRVM_SRC_GPU) != 0;
 }
 
-/* Start GPU sampling if the theme shows GPU readings, and log why the
- * readings are empty when
- * there's no GPU to read. */
+/* Point the sampler at the sources the theme shows. That includes
+ * starting GPU sampling if the theme shows GPU readings, and logging why
+ * those readings are empty when there's no GPU to read. */
 static void sampler_prepare(struct trvm_sampler *s, const struct trvm_theme *th)
 {
+    /* Read only what the theme shows. (The picker keeps reading every
+     * source, so the readings are there the moment a theme is picked.) */
+    trvm_sampler_want(s, theme_sources(th));
     if (!theme_uses_gpu(th))
         return;
     trvm_sampler_use_gpu(s);
