@@ -29,6 +29,7 @@
 #include "render.h"
 #include "font.h"
 #include "video.h"
+#include "video_decode.h"   /* trvm_video_rotation_tag */
 #include "errors.h"      /* TRVM_ERR_* codes */
 #include "theme.h"
 #include "fields.h"

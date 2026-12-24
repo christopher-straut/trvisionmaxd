@@ -1,4 +1,5 @@
 trvisionmaxd usr/bin
+trvisionmaxd-video.so usr/lib/trvisionmaxd
 debian/trvisionmaxd.conf etc/trvisionmaxd
 themes/system usr/share/trvisionmaxd/themes
 themes/nebula usr/share/trvisionmaxd/themes

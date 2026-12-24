@@ -7,7 +7,8 @@
  *
  * trvm_video_open() decodes the clip once and keeps every frame the
  * screen will show as a finished wire JPEG in memory; playback then only
- * reads that cache. video.c explains the pre-pass and the pacing. Memory
+ * reads that cache. video.c explains the pre-pass and the pacing, and
+ * video_decode.c holds the decoder, the one part that uses ffmpeg. Memory
  * use is roughly 30-40 KB per cached frame, so a 6-second clip at 30 fps
  * takes about 15 MB, or about half that with fps = 15.
  */
@@ -59,13 +60,6 @@ size_t trvm_video_cache_limit_for(unsigned long long total_kb,
 
 /* The cache limit right now, from /proc/meminfo. */
 size_t trvm_video_cache_limit(void);
-
-/* A rotation in degrees, as ffmpeg reads the angle from a clip's display
- * matrix (anywhere in [-180, 180], so a half turn can be 180 or -180),
- * as one of the four tags the engine turns frames by: 0, 90, 180 or -90.
- * An angle more than a degree away from a quarter turn gives 0 (the
- * frame is left as stored). Pure, for the tests. */
-int trvm_video_rotation_tag(double degrees);
 
 struct trvm_video;
 
@@ -126,6 +120,18 @@ int trvm_video_open(const char *path,
 
 /* Release everything (including the full frame cache). Safe on NULL. */
 void trvm_video_close(struct trvm_video *v);
+
+/*
+ * Unload the video decoder and the ffmpeg libraries that came with it.
+ * Playing a clip needs only its cached frames, so once trvm_video_open
+ * has returned, the decoder is about 14 MB of memory with nothing left to
+ * do. The next trvm_video_open loads the decoder again, which takes a
+ * moment. The daemon, with one video for its whole life, unloads the
+ * decoder after opening that video. The theme picker opens one video
+ * after another and keeps the decoder loaded. A no-op if the decoder
+ * isn't loaded.
+ */
+void trvm_video_unload_decoder(void);
 
 /*
  * Wait for the next frame's time, then return that frame's cached wire

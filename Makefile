@@ -2,7 +2,7 @@
 #
 # Targets:
 #
-#   make            build the trvisionmaxd binary
+#   make            build the trvisionmaxd binary and its video decoder
 #   make test       build and run the unit tests (no hardware needed)
 #   make run        build and run the daemon (Ctrl-C to stop)
 #   make clean      remove build artifacts
@@ -13,7 +13,8 @@
 #   libfreetype-dev   TTF/OTF text rendering
 #   libfontconfig-dev finding fonts by name, wherever they are installed
 #   libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
-#                     background video engine
+#                     decoding background videos (only the video decoder,
+#                     trvisionmaxd-video.so, links these)
 # See README.md.
 
 CC      ?= gcc
@@ -25,12 +26,18 @@ CC      ?= gcc
 #
 # _DEFAULT_SOURCE exposes the POSIX bits (usleep, sigaction, ...) that a bare
 # -std=c11 would otherwise hide. freetype headers live in a non-default
-# include dir on Debian; -ldl is for the dlopen()-based NVIDIA NVML probe.
+# include dir on Debian; -ldl is for dlopen(), which loads NVIDIA's library
+# and the video decoder.
+#
+# ffmpeg's libraries bring in more than a hundred others, about 10 MB of
+# memory, and only a theme with a video background needs them. So only the
+# video decoder links them, and the program loads the decoder when a video
+# opens (see src/video.c).
 CFLAGS  ?= -O2 -g
 override CFLAGS += -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror \
                    -I/usr/include/freetype2
-LDLIBS  := -lusb-1.0 -ljpeg -lfreetype -lfontconfig -ldl \
-           -lavformat -lavcodec -lswscale -lavutil -lm
+LDLIBS     := -lusb-1.0 -ljpeg -lfreetype -lfontconfig -ldl -lm
+VIDEO_LIBS := -lavformat -lavcodec -lswscale -lavutil -lm
 
 # The version lives only in the top entry of debian/changelog
 # ("trvisionmaxd (1.0.0) trixie"), so one edit updates both --version and
@@ -44,6 +51,10 @@ override CPPFLAGS += -DVERSION='"$(VERSION)"'
 # Keep the public binary name; sources live in src/.
 SRC    := src
 TARGET := trvisionmaxd
+# The video decoder: the one source file that uses ffmpeg, as a shared
+# object the program loads from its own folder or /usr/lib/trvisionmaxd.
+DECODER     := trvisionmaxd-video.so
+DECODER_SRC := $(SRC)/video_decode.c
 
 # Modules (one translation unit each). frame.c is pure geometry.
 FRAME    := $(SRC)/frame.c
@@ -61,7 +72,7 @@ ALL := $(FRAME) $(JPEG) $(USB) $(FIELDS) $(FONT) $(THEME) $(RENDER) $(VIDEO) $(M
 
 .PHONY: all test run clean
 
-all: $(TARGET)
+all: $(TARGET) $(DECODER)
 
 # debian/changelog is a prerequisite because the version comes from there:
 # a new changelog entry must rebuild the binary, or --version keeps
@@ -69,16 +80,26 @@ all: $(TARGET)
 $(TARGET): $(ALL) $(wildcard $(SRC)/*.h) debian/changelog
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(ALL) $(LDLIBS)
 
+$(DECODER): $(DECODER_SRC) $(wildcard $(SRC)/*.h)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -shared $(LDFLAGS) -o $@ $(DECODER_SRC) $(VIDEO_LIBS)
+
 # The unit tests link every module except main.c (theme, fields, render,
 # font, JPEG, frame helpers); nothing on their paths touches USB hardware.
-TEST_SRCS := $(filter-out $(MAIN),$(ALL)) $(TEST)
+# They link the video decoder in directly (TRVM_VIDEO_BUILTIN) so the tests
+# run from any folder.
+TEST_SRCS := $(filter-out $(MAIN),$(ALL)) $(DECODER_SRC) $(TEST)
 
-test: $(TEST_SRCS) $(wildcard $(SRC)/*.h)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o test_frame $(TEST_SRCS) $(LDLIBS)
+# The last step runs the program itself on a packaged video theme, to
+# check that the program finds and loads its decoder. The unit tests can't
+# check that, with the decoder linked in. (--preview needs no cooler, and
+# the picture goes to /dev/null.)
+test: all $(TEST_SRCS) $(wildcard $(SRC)/*.h)
+	$(CC) $(CPPFLAGS) -DTRVM_VIDEO_BUILTIN $(CFLAGS) $(LDFLAGS) -o test_frame $(TEST_SRCS) $(LDLIBS) $(VIDEO_LIBS)
 	./test_frame
+	./$(TARGET) --theme themes/plasma --preview /dev/null
 
-run: $(TARGET)
+run: all
 	./$(TARGET)
 
 clean:
-	rm -f $(TARGET) test_frame
+	rm -f $(TARGET) $(DECODER) test_frame
