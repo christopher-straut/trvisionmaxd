@@ -43,7 +43,8 @@
 #define TRVM_HANDSHAKE_RETRIES   3     /* settle time for the firmware to
 #boot */
 
-#define TRVM_WRITE_CHUNK  (16 * 1024) /* bytes per libusb bulk write     */
+#define TRVM_WRITE_CHUNK  (16 * 1024) /* bytes per write when a frame
+                                       * can't go out as one transfer  */
 #define TRVM_ZLP_TIMEOUT     5000    /* ms for the (usually fast) writes   */
 
 struct libusb_device_handle;
@@ -59,6 +60,8 @@ struct usb_lcd {
     uint8_t ep_out; /* resolved OUT endpoint (expected TRVM_EP_OUT)        */
     uint8_t ep_in;  /* resolved IN  endpoint  (expected TRVM_EP_IN)         */
     bool    connected;
+    bool    small_writes; /* frames go out in TRVM_WRITE_CHUNK pieces
+                           * (see push_wire in usb_lcd.c)            */
 };
 
 /*
@@ -94,7 +97,7 @@ void usb_lcd_shutdown(void);
  * (480x854 RGB triplets, row-major). This builds the 64-byte picture frame
  * header, JPEG-encodes the payload (rotating 90deg into the 854x480 wire
  * layout while doing so, so no landscape intermediate buffer is needed),
- * and pushes header+payload to the OUT endpoint in 16 KiB chunks (with a
+ * and pushes header+payload to the OUT endpoint as one transfer (with a
  * zero-length packet if the total is a multiple of 512).
  *
  * Return 0 on success, or a non-zero error code:
@@ -109,7 +112,7 @@ int usb_lcd_send_frame(struct usb_lcd *lcd, const uint8_t *portrait);
  * Push an already-encoded 854x480 (TRVM_WIRE_W x TRVM_WIRE_H) JPEG payload
  * straight to the panel, skipping the encoder: builds the 64-byte header
  * and bulk-writes header+payload exactly as usb_lcd_send_frame() does:
- * one buffer, written in 16 KiB pieces, then an empty packet if the
+ * one buffer, written as one transfer, then an empty packet if the
  * length is a multiple of 512.
  *
  * `jpeg` must hold a valid complete JPEG image; the engine pre-encodes

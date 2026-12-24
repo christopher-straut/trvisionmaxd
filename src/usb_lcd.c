@@ -266,11 +266,19 @@ int usb_lcd_open(struct usb_lcd **out, uint8_t *pm_out, uint8_t *sub_out,
 
 /*
  * Send one frame (header and payload in one buffer) to the OUT endpoint
- * in 16 KiB writes. Each write must move every byte it is handed; if one
- * moves fewer, the frame is incomplete and the call fails. When the frame
- * length is a multiple of 512, an empty packet follows, which the firmware
- * needs to see where the frame ends. Returns 0, -8 on a USB I/O failure,
- * or -7 when a write comes up short. `buf` must outlive the call.
+ * as one transfer. libusb and the kernel cut a transfer into USB packets,
+ * so the cooler receives the same packets whatever the size of the
+ * writes, and one write per frame costs the fewest system calls.
+ *
+ * A kernel that can't take a whole frame at once refuses the transfer
+ * before any byte moves, and libusb reports "out of memory". From then
+ * on, this connection sends its frames in 16 KiB writes.
+ *
+ * Each write must move every byte it is handed; if one moves fewer, the
+ * frame is incomplete and the call fails. When the frame length is a
+ * multiple of 512, an empty packet follows, which the firmware needs to
+ * see where the frame ends. Returns 0, -8 on a USB I/O failure, or -7
+ * when a write comes up short. `buf` must outlive the call.
  */
 static int push_wire(struct usb_lcd *lcd, const uint8_t *buf, size_t total)
 {
@@ -280,17 +288,25 @@ static int push_wire(struct usb_lcd *lcd, const uint8_t *buf, size_t total)
 
     while (remaining > 0) {
         size_t n = remaining;
-        if (n > TRVM_WRITE_CHUNK)
+        if (lcd->small_writes && n > TRVM_WRITE_CHUNK)
             n = TRVM_WRITE_CHUNK;
 
         int transferred = 0;
         int rc = libusb_bulk_transfer(lcd->dev, lcd->ep_out,
                                       (unsigned char *)cursor,
                                       (int)n, &transferred, TRVM_ZLP_TIMEOUT);
+        if (rc == LIBUSB_ERROR_NO_MEM && transferred == 0 &&
+            !lcd->small_writes && n > TRVM_WRITE_CHUNK) {
+            fprintf(stderr, "note: the kernel refused a %zu-byte frame as "
+                    "one USB transfer, so frames now go out in %d-byte "
+                    "writes\n", n, TRVM_WRITE_CHUNK);
+            lcd->small_writes = true;
+            continue;                        /* the same bytes again */
+        }
         if (rc != 0) {
             set_usb_err(rc); /* I/O error */
             fprintf(stderr,
-                    "bulk OUT ep=0x%02x %zu-byte chunk failed: %s\n",
+                    "bulk OUT ep=0x%02x %zu-byte write failed: %s\n",
                     lcd->ep_out, n, s_last_usb_err);
             return TRVM_ERR_WRITE_IO;
         }
