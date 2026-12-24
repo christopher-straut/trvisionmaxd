@@ -186,6 +186,10 @@ struct trvm_render {
     const struct trvm_theme *theme; /* caller keeps valid until close()  */
     struct trvm_font        *font;
     uint8_t                 *bg_img; /* decoded cover-scaled background  */
+    /* 1 for each widget that has been painted into bg_img for good, and
+     * so is left out of every frame (see bake_static_widgets). */
+    uint8_t                 *baked;
+    int                      bake_done;
     struct text_cache      *text_caches; /* one per widget, [n_widgets]   */
     struct trvm_font      **wfonts;  /* per widget: its font (shared)      */
     uint8_t                *wfont_owned; /* 1 where wfonts[i] is closed here */
@@ -270,7 +274,9 @@ int trvm_render_open(struct trvm_render **out, const struct trvm_theme *theme)
         r->wfonts = calloc((size_t)n, sizeof *r->wfonts);
         r->wfont_owned = calloc((size_t)n, 1);
         r->hist = calloc((size_t)n, sizeof *r->hist);
-        if (!r->text_caches || !r->wfonts || !r->wfont_owned || !r->hist) {
+        r->baked = calloc((size_t)n, 1);
+        if (!r->text_caches || !r->wfonts || !r->wfont_owned || !r->hist ||
+            !r->baked) {
             rc = TRVM_ERR_NO_MEM;
             goto fail;
         }
@@ -344,6 +350,7 @@ void trvm_render_close(struct trvm_render *r)
     if (r->font)
         trvm_font_close(r->font);
     free(r->bg_img);
+    free(r->baked);
     free_text_caches(r);
     free(r->ov_black);
     free(r->ov_white);
@@ -811,6 +818,29 @@ static void blend_rect(uint8_t *buf, int x, int y, int bw, int bh,
     }
     if (alpha <= 0)
         return;
+    /* A big rectangle: the blend of a channel depends only on the value
+     * under it, so work the blend out once for each of the 256 values and
+     * look the pixels up. (A small one, like a column of a graph's fill,
+     * is quicker blended directly.) */
+    if ((long)bw * bh >= 2048) {
+        uint8_t lut[3][256];
+        for (int v = 0; v < 256; v++) {
+            uint8_t px3[3] = { (uint8_t)v, (uint8_t)v, (uint8_t)v };
+            blend_px(px3, (uint8_t)alpha, c);
+            lut[0][v] = px3[0];
+            lut[1][v] = px3[1];
+            lut[2][v] = px3[2];
+        }
+        for (int py = y < 0 ? 0 : y; py < y + bh && py < TRVM_PORTRAIT_H; py++)
+            for (int px = x < 0 ? 0 : x;
+                 px < x + bw && px < TRVM_PORTRAIT_W; px++) {
+                uint8_t *p = buf + ((size_t)py * TRVM_PORTRAIT_W + px) * 3;
+                p[0] = lut[0][p[0]];
+                p[1] = lut[1][p[1]];
+                p[2] = lut[2][p[2]];
+            }
+        return;
+    }
     for (int py = y < 0 ? 0 : y; py < y + bh && py < TRVM_PORTRAIT_H; py++)
         for (int px = x < 0 ? 0 : x; px < x + bw && px < TRVM_PORTRAIT_W; px++)
             blend_px(buf + ((size_t)py * TRVM_PORTRAIT_W + px) * 3,
@@ -929,18 +959,91 @@ static void paint_graph(struct trvm_render *r, const struct trvm_widget *w,
     }
 }
 
+static void paint_widget(struct trvm_render *r, int i, struct trvm_snap *snap,
+                         uint8_t *portrait)
+{
+    const struct trvm_widget *w = &r->theme->widgets[i];
+    switch (w->wtype) {
+    case TRVM_W_TEXT:  paint_text(r, w, i, snap, portrait);  break;
+    case TRVM_W_BAR:   paint_bar(r, w, i, snap, portrait);   break;
+    case TRVM_W_RECT:  paint_rect(w, portrait);              break;
+    case TRVM_W_GRAPH: paint_graph(r, w, i, snap, portrait); break;
+    }
+}
+
 void trvm_render_widgets(struct trvm_render *r, struct trvm_snap *snap,
                          uint8_t *portrait)
 {
+    for (int i = 0; i < r->theme->n_widgets; i++)
+        paint_widget(r, i, snap, portrait);
+}
+
+/* Does the widget draw the same pixels in every frame? A rectangle does,
+ * and so does text that is written in the theme (a text that makes its
+ * AM/PM smaller looks at the time for that, so that one is left out). */
+static int widget_is_static(const struct trvm_widget *w)
+{
+    return w->wtype == TRVM_W_RECT ||
+           (w->wtype == TRVM_W_TEXT && !w->field[0] && !w->ampm_small);
+}
+
+/* The rectangle a widget can draw in: its box, plus for a bar with
+ * overlay text some rows above and below, because the text of a thin bar
+ * can reach past the bar. */
+static void widget_reach(const struct trvm_widget *w, int *x0, int *y0,
+                         int *x1, int *y1)
+{
+    int x, y, bw, bh;
+    box_px(w, &x, &y, &bw, &bh);
+    const int over = (w->wtype == TRVM_W_BAR && w->overlay)
+                     ? (w->size > bh ? w->size : bh) : 0;
+    *x0 = x;
+    *x1 = x + bw;
+    *y0 = y - over;
+    *y1 = y + bh + over;
+}
+
+/*
+ * Paint the widgets that never change into the background picture, once,
+ * so a frame is the picture plus only the widgets that do change. A
+ * translucent panel is the costly case: blending the panel over the
+ * picture was about half of the drawing time of a theme that has one.
+ *
+ * The frame must come out the same as painting every widget in theme
+ * order, so a static widget is baked only if no widget before it that
+ * stays unbaked can draw on the same pixels. Such a widget would have
+ * been painted under the static one, and would now land on top.
+ *
+ * Only a theme with a background picture does this. The picture is held
+ * in memory anyway. A color or gradient theme would need a picture-sized
+ * buffer of its own for the same trick.
+ */
+static void bake_static_widgets(struct trvm_render *r)
+{
+    r->bake_done = 1;
     const struct trvm_widget *ws = r->theme->widgets;
+    struct trvm_snap none;
+    memset(&none, 0, sizeof none);
     for (int i = 0; i < r->theme->n_widgets; i++) {
-        const struct trvm_widget *w = &ws[i];
-        switch (w->wtype) {
-        case TRVM_W_TEXT:  paint_text(r, w, i, snap, portrait);  break;
-        case TRVM_W_BAR:   paint_bar(r, w, i, snap, portrait);   break;
-        case TRVM_W_RECT:  paint_rect(w, portrait);              break;
-        case TRVM_W_GRAPH: paint_graph(r, w, i, snap, portrait); break;
+        if (!widget_is_static(&ws[i]))
+            continue;
+        int ax0, ay0, ax1, ay1, clear = 1;
+        widget_reach(&ws[i], &ax0, &ay0, &ax1, &ay1);
+        for (int j = 0; j < i && clear; j++) {
+            if (r->baked[j])
+                continue;
+            int bx0, by0, bx1, by1;
+            widget_reach(&ws[j], &bx0, &by0, &bx1, &by1);
+            clear = ax1 <= bx0 || bx1 <= ax0 || ay1 <= by0 || by1 <= ay0;
         }
+        if (!clear)
+            continue;
+        paint_widget(r, i, &none, r->bg_img);
+        r->baked[i] = 1;
+        /* A baked text's strip has done its work. */
+        struct text_cache *tc = &r->text_caches[i];
+        free(tc->strip);
+        memset(tc, 0, sizeof *tc);
     }
 }
 
@@ -955,9 +1058,16 @@ int trvm_render_frame(struct trvm_render *r, struct trvm_snap *snap,
      * color fill below.) */
     const struct trvm_bg *bg = &r->theme->bg;
     if (bg->kind == TRVM_BG_IMAGE && r->bg_img) {
-        /* Cover-scaled to exactly the portrait size; blit 1:1. */
+        /* Cover-scaled to exactly the portrait size; blit 1:1. The
+         * picture already holds the widgets that never change. */
+        if (!r->bake_done)
+            bake_static_widgets(r);
         memcpy(portrait, r->bg_img,
                (size_t)TRVM_PORTRAIT_W * TRVM_PORTRAIT_H * 3);
+        for (int i = 0; i < r->theme->n_widgets; i++)
+            if (!r->baked[i])
+                paint_widget(r, i, snap, portrait);
+        return 0;
     } else if (bg->kind == TRVM_BG_GRADIENT) {
         fill_gradient(portrait, bg->c1, bg->c2, bg->horizontal);
     } else {
