@@ -1,0 +1,19 @@
+#!/bin/sh
+# test stand-in for gh: adds each call to the file $CALLS, every argument in
+# brackets, and reaches nothing. It answers "release view" as $RELEASE says:
+# "draft", "published", or anything else for a tag without a release.
+#
+# This file is the same in every project that uses it.
+{
+    printf 'gh'
+    for argument in "$@"; do printf ' [%s]' "$argument"; done
+    printf '\n'
+} >> "$CALLS"
+
+if [ "$1 $2" = "release view" ]; then
+    case $RELEASE in
+    draft) echo true ;;
+    published) echo false ;;
+    *) echo "release not found" >&2; exit 1 ;;
+    esac
+fi

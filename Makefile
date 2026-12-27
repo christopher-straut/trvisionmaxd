@@ -3,7 +3,9 @@
 # Targets:
 #
 #   make            build the trvisionmaxd binary and its video decoder
-#   make test       build and run the unit tests (no hardware needed)
+#   make test       build and run the unit tests, check that the version
+#                   numbers agree, and test the release script (no
+#                   hardware needed)
 #   make run        build and run the daemon (Ctrl-C to stop)
 #   make clean      remove build artifacts
 #
@@ -39,12 +41,14 @@ override CFLAGS += -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror \
 LDLIBS     := -lusb-1.0 -ljpeg -lfreetype -lfontconfig -ldl -lm
 VIDEO_LIBS := -lavformat -lavcodec -lswscale -lavutil -lm
 
-# The version lives only in the top entry of debian/changelog
+# The version lives in the top entry of debian/changelog
 # ("trvisionmaxd (1.0.0) trixie"), so one edit updates both --version and
-# the .deb. The grep finds the first run of digits and dots, which is
-# "1.0.0". The package is native (debian/source/format), so the version
-# has no Debian revision. The pattern avoids ")" on purpose: inside
-# $(shell ...), a ")" would end the make function early.
+# the .deb. `make test` checks that the manual pages and the package file
+# names in the README carry the changelog version. The grep finds the
+# first run of digits and dots, which is "1.0.0". The package is native
+# (debian/source/format), so the version has no Debian revision. The
+# pattern avoids ")" on purpose: inside $(shell ...), a ")" would end the
+# make function early.
 VERSION := $(shell head -1 debian/changelog | grep -o '[0-9][0-9.]*' | head -1)
 override CPPFLAGS += -DVERSION='"$(VERSION)"'
 
@@ -89,14 +93,29 @@ $(DECODER): $(DECODER_SRC) $(wildcard $(SRC)/*.h)
 # run from any folder.
 TEST_SRCS := $(filter-out $(MAIN),$(ALL)) $(DECODER_SRC) $(TEST)
 
-# The last step runs the program itself on a packaged video theme, to
-# check that the program finds and loads its decoder. The unit tests can't
-# check that, with the decoder linked in. (--preview needs no cooler, and
-# the picture goes to /dev/null.)
+# After the unit tests, the program itself runs on a packaged video theme,
+# to check that the program finds and loads its decoder. The unit tests
+# can't check that, with the decoder linked in. (--preview needs no cooler,
+# and the picture goes to /dev/null.)
+#
+# The last steps check the version in the manual pages and the README
+# against debian/changelog, and run the script of the CI's release job with
+# a stand-in for gh (.github/scripts/draft-release-test.sh).
 test: all $(TEST_SRCS) $(wildcard $(SRC)/*.h)
 	$(CC) $(CPPFLAGS) -DTRVM_VIDEO_BUILTIN $(CFLAGS) $(LDFLAGS) -o test_frame $(TEST_SRCS) $(LDLIBS) $(VIDEO_LIBS)
 	./test_frame
 	./$(TARGET) --theme themes/plasma --preview /dev/null
+	@for page in man/trvisionmaxd.1 man/trvisionmaxd-theme.5; do \
+	  grep -q '"trvisionmaxd $(VERSION)"' $$page || \
+	    { echo "$$page does not match debian/changelog ($(VERSION))"; exit 1; }; \
+	done
+	@for name in $$(grep -oE 'trvisionmaxd_[0-9][0-9.]*_amd64\.deb' README.md | sort -u); do \
+	  [ "$$name" = "trvisionmaxd_$(VERSION)_amd64.deb" ] || \
+	    { echo "$$name in the README does not match debian/changelog ($(VERSION))"; exit 1; }; \
+	done
+	@grep -q 'to upgrade to version $(VERSION):' README.md || \
+	  { echo "the upgrade example in the README does not match debian/changelog ($(VERSION))"; exit 1; }
+	sh .github/scripts/draft-release-test.sh
 
 run: all
 	./$(TARGET)

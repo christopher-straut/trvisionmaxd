@@ -2,7 +2,8 @@ name: CI
 
 # One run per change: a pull request runs once, and so does a push to
 # main or a version tag. (A plain "push" trigger also fired for every
-# pull request branch, so each change ran twice.)
+# pull request branch, so each change ran twice.) A run for a version
+# tag also drafts a release.
 on:
   push:
     branches: [main]
@@ -10,11 +11,21 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A run may read the repository. The release job at the end is the one
+# job that may write to it.
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Build and test on Debian 13
     runs-on: ubuntu-latest
     container: debian:trixie
+    # A run takes about two minutes. GitHub ends a run that hangs after
+    # this many.
+    timeout-minutes: 30
+    outputs:
+      artifact: ${{ steps.artifact.outputs.name }}
     steps:
       - uses: actions/checkout@v7
 
@@ -26,9 +37,22 @@ jobs:
           apt-get install -y --no-install-recommends dpkg-dev
           apt-get build-dep -y --no-install-recommends ./
 
+      # A release is tagged with the version in debian/changelog. `make
+      # test` checks that the manual pages and the README carry the same
+      # version.
+      - name: Check the version
+        run: |
+          version=$(dpkg-parsechangelog -S Version)
+          echo "debian/changelog $version"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "the tag $GITHUB_REF_NAME does not match version $version"; exit 1
+          fi
+
       - name: Build
         run: make
 
+      # The unit tests, the version in the manual pages and the README,
+      # and the script of the release job with a stand-in for gh.
       - name: Unit tests
         run: make test
 
@@ -61,6 +85,20 @@ jobs:
               { echo "theme $t is not in the package"; exit 1; }
           done
 
+      # Installed the way the README says, on a system that has nothing
+      # yet: a package the program needs and doesn't name fails here. The
+      # installed program then draws one picture of a packaged theme with
+      # a video background, which takes the decoder and the themes from
+      # the folders the package put them in. (--preview needs no cooler.)
+      - name: Install the package and start the program
+        run: |
+          apt-get install -y ./dist/trvisionmaxd_*_amd64.deb
+          version=$(dpkg-parsechangelog -S Version)
+          [ "$(trvisionmaxd --version | head -n 1)" = "trvisionmaxd $version" ] ||
+            { echo "the installed program is not version $version"; exit 1; }
+          cd /
+          trvisionmaxd --theme plasma --preview /dev/null
+
       # Every run keeps its package for a week, so a fix can be tried on
       # a real cooler before a release. The package file carries the
       # version of the last release, so the artifact is named after the
@@ -77,3 +115,51 @@ jobs:
           path: dist/trvisionmaxd_*_amd64.deb
           if-no-files-found: error
           retention-days: 7
+
+  # Every run that is not for a version tag: the steps of the release job
+  # as far as the call that makes the release. The script prints the
+  # title, the package and the notes the release would have.
+  rehearse:
+    name: Rehearse the release
+    needs: build
+    if: github.ref_type != 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: dist
+
+      - name: Show the release a version tag would make
+        run: sh .github/scripts/draft-release.sh --show dist/*.deb
+
+  # For a version tag, once every step of the build job has passed: a
+  # draft release with the package this run built and tested. GitHub
+  # shows the draft only to the people who can change the repository,
+  # until one of them publishes it. A run started again for the same tag
+  # replaces the package of the draft, and leaves a published release as
+  # it is.
+  release:
+    name: Draft the release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: dist
+
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: sh .github/scripts/draft-release.sh "$GITHUB_REF_NAME" dist/*.deb
