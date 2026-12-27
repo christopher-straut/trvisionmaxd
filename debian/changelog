@@ -1,3 +1,9 @@
+trvisionmaxd (1.2.1) trixie; urgency=medium
+
+  * Release the package from the CI. The program is the same as in 1.2.0.
+
+ -- Christopher Straut <chris@straut.net>  Sat, 26 Dec 2026 23:37:14 -0500
+
 trvisionmaxd (1.2.0) trixie; urgency=medium
 
   * Use about a third of the CPU time for still themes, and about 7 MB
