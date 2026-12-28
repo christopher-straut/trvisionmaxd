@@ -69,6 +69,13 @@ struct trvm_video;
 size_t trvm_video_frame_count(const struct trvm_video *v);
 long long trvm_video_frame_ns(const struct trvm_video *v, size_t i);
 
+/* The frame on screen now: the number, counted from 0, of the frame the
+ * last trvm_video_present_frame returned. */
+size_t trvm_video_shown_index(const struct trvm_video *v);
+
+/* How much of the memory limit the cache of an open clip left unused. */
+size_t trvm_video_spare_bytes(const struct trvm_video *v);
+
 /* One open, looping background clip. trvm_video_open fills the struct
  * and trvm_video_close releases the struct; the members are internal. */
 struct trvm_video {

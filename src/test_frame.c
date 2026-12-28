@@ -2607,7 +2607,7 @@ static void still_check(struct trvm_still *st, const uint8_t *portrait,
     uint8_t *fresh = NULL;
     size_t len = 0, flen = 0;
     int ok = src && got && ref &&
-             trvm_still_encode(st, portrait, &jpeg, &len) == 0 &&
+             trvm_still_encode(st, portrait, NULL, &jpeg, &len) == 0 &&
              trvm_jpeg_encode_video_frame(portrait, &fresh, &flen) == 0 &&
              trvm_jpeg_decode_wire(jpeg, len, got) == 0 &&
              trvm_jpeg_decode_wire(fresh, flen, ref) == 0;
@@ -2650,8 +2650,8 @@ static void test_still_encoder(void)
     /* The same picture again: the same JPEG, with no work done. */
     const uint8_t *j1 = NULL, *j2 = NULL;
     size_t l1 = 0, l2 = 0;
-    CHECK(trvm_still_encode(st, p, &j1, &l1) == 0 &&
-          trvm_still_encode(st, p, &j2, &l2) == 0 && j1 == j2 && l1 == l2,
+    CHECK(trvm_still_encode(st, p, NULL, &j1, &l1) == 0 &&
+          trvm_still_encode(st, p, NULL, &j2, &l2) == 0 && j1 == j2 && l1 == l2,
           "still encoder: an unchanged picture keeps its JPEG");
 
     /* A small change, like a digit of a clock. */
@@ -2679,7 +2679,7 @@ static void test_still_encoder(void)
                        (uint8_t)(x + y));
         const uint8_t *j = NULL;
         size_t l = 0;
-        if (step < 59 && trvm_still_encode(st, p, &j, &l) != 0) {
+        if (step < 59 && trvm_still_encode(st, p, NULL, &j, &l) != 0) {
             CHECK(0, "still encoder: a patch in a long run encodes");
             break;
         }
@@ -2838,6 +2838,248 @@ out:
     free(jr); free(jp); free(sr); free(sp);
     trvm_render_close(r);
     trvm_theme_free(th);
+}
+
+/* A theme with every kind of widget, for the tests that change the data
+ * step by step: widgets on panels, over each other, and on their own, and
+ * a thin bar whose text reaches past the bar. */
+#define STEP_WIDGETS \
+    "glass = type=rect x=3 y=44 w=94 h=30 fill=#101830 opacity=55\n" \
+    "label = type=text x=5 y=45 w=40 h=5 text=\"Steady\" fg=#ffee00\n" \
+    "load  = type=text x=50 y=45 w=45 h=5 field=cpu.percent format=%.0f " \
+        "warn=60 crit=90\n" \
+    "over  = type=rect x=60 y=43 w=10 h=5 fill=#ff0000 opacity=40\n" \
+    "graph = type=graph x=5 y=52 w=90 h=9 field=cpu.percent fill=#6fe3ff " \
+        "window=20\n" \
+    "bar   = type=bar x=5 y=66 w=90 h=1 field=mem.percent overlay=yes " \
+        "scale=2\n" \
+    "near  = type=text x=5 y=67.2 w=60 h=4 text=\"by the bar\"\n" \
+    "clock = type=text x=0 y=3 w=100 h=12 field=time format=\"%I:%M:%S %p\" " \
+        "ampm=small shadow=#05020f\n" \
+    "boxed = type=text x=10 y=20 w=30 h=5 field=net.rx_bps unit=auto " \
+        "format=%.1f bg=#203040\n" \
+    "gone  = type=text x=50 y=20 w=30 h=5 field=gpu.percent fallback=hide\n" \
+    "empty = type=bar x=10 y=30 w=80 h=3 field=gpu.percent fallback=n/a\n"
+
+/* The data of step `i`: some values change at every step, some now and
+ * then, some come and go. */
+static void step_snap(struct trvm_snap *snap, int i)
+{
+    memset(snap, 0, sizeof *snap);
+    snap->seq = (unsigned long)(i / 2) + 1;    /* some steps: clock only */
+    const int k = i / 2;
+    snap->have_cpu_pct = k % 7 != 6;
+    snap->cpu_pct = (k * 37) % 101;
+    snap->have_mem_pct = 1;
+    snap->mem_pct = 40.0 + k / 5;
+    snap->have_net_rbps = 1;
+    snap->net_rbps = k % 3 ? 1.5e6 : 12.0;
+    snap->have_gpu_util = k % 9 > 4;
+    snap->gpu_util = 50.0;
+    snap->have_time = 1;
+    snap->time_tm.tm_hour = 11 + (i > 20);
+    snap->time_tm.tm_min = 59;
+    snap->time_tm.tm_sec = i % 60;
+}
+
+/* trvm_render_update_frame paints only what changed. Its picture must be
+ * the picture trvm_render_frame draws from nothing, and the MCUs it calls
+ * unchanged must be. */
+static void test_update_frame(void)
+{
+    static const char *bgs[][2] = {
+        { "gradient #0d1117 #461b72", "a gradient" },
+        { "gradient #0d1117 #461b72 horizontal", "a horizontal gradient" },
+        { "color #204060", "a color" },
+        { "image background.jpg", "a picture" },
+    };
+    const size_t n = (size_t)PW * PH * 3;
+    uint8_t *want = malloc(n), *last = malloc(n);
+    uint8_t *img = malloc((size_t)240 * 427 * 3);
+    if (!want || !last || !img) {
+        g_failures++;
+        goto out;
+    }
+    for (int y = 0; y < 427; y++)
+        for (int x = 0; x < 240; x++)
+            px_put(img, 240, x, y, (uint8_t)(x + y), (uint8_t)(x * 2),
+                   (uint8_t)(255 - y / 2));
+    for (size_t b = 0; b < sizeof bgs / sizeof bgs[0]; b++) {
+        char dir[160], file[PATH_MAX], txt[2048], err[192] = "", msg[128];
+        snprintf(dir, sizeof dir, "%s/theme-update%zu", tmp_root(), b);
+        snprintf(txt, sizeof txt, "background = %s\n[widgets]\n%s",
+                 bgs[b][0], STEP_WIDGETS);
+        struct trvm_theme *th = NULL;
+        struct trvm_render *kept = NULL, *fresh = NULL;
+        int ok = write_theme(dir, txt) == 0;
+        snprintf(file, sizeof file, "%s/background.jpg", dir);
+        ok = ok && write_jpeg_file(file, img, 240, 427) == 0 &&
+             trvm_theme_load(dir, &th, err, sizeof err) == 0 &&
+             trvm_render_open(&kept, th) == 0 &&
+             trvm_render_open(&fresh, th) == 0;
+        snprintf(msg, sizeof msg, "update frame: the theme on %s loads",
+                 bgs[b][1]);
+        CHECK(ok, msg);
+        int same = ok, map_ok = ok, skipped = 0;
+        for (int i = 0; i < 60 && same && map_ok; i++) {
+            struct trvm_snap snap;
+            step_snap(&snap, i);
+            const uint8_t *got = NULL, *dirty = NULL;
+            same = trvm_render_update_frame(kept, &snap, &got, &dirty) == 0 &&
+                   trvm_render_frame(fresh, &snap, want) == 0 &&
+                   memcmp(got, want, n) == 0;
+            for (int y = 0; same && i > 0 && y < PH; y++)
+                for (int x = 0; x < PW; x++) {
+                    const size_t o = ((size_t)y * PW + x) * 3;
+                    if (memcmp(got + o, last + o, 3) != 0 &&
+                        !dirty[(x / 16) * TRVM_WIRE_MCU_COLS +
+                               (PH - 1 - y) / 16])
+                        map_ok = 0;
+                }
+            for (int m = 0; same && i > 0 &&
+                 m < TRVM_WIRE_MCU_ROWS * TRVM_WIRE_MCU_COLS; m++)
+                skipped += !dirty[m];
+            if (same)
+                memcpy(last, got, n);
+        }
+        snprintf(msg, sizeof msg, "update frame: on %s, 60 updates equal "
+                 "frames drawn from nothing", bgs[b][1]);
+        CHECK(same, msg);
+        snprintf(msg, sizeof msg, "update frame: on %s, every changed pixel "
+                 "is in an MCU marked dirty", bgs[b][1]);
+        CHECK(map_ok && skipped > 0, msg);
+        trvm_render_close(kept);
+        trvm_render_close(fresh);
+        trvm_theme_free(th);
+    }
+out:
+    free(want);
+    free(last);
+    free(img);
+}
+
+/* The splicer reuses what it made the last time a frame was shown. Over a
+ * looping clip with changing widgets, its frames must have the pixels
+ * trvm_jpeg_splice gives, with room for every frame, for some, and for
+ * none. */
+static void test_splicer(void)
+{
+    enum { FRAMES = 5, STEPS = 60 };
+    const size_t n = (size_t)TRVM_WIRE_W * TRVM_WIRE_H * 3;
+    uint8_t *portrait = malloc((size_t)PW * PH * 3);
+    uint8_t *a = malloc(n), *b = malloc(n);
+    uint8_t *jpeg[FRAMES] = { NULL };
+    size_t len[FRAMES] = { 0 };
+    struct trvm_theme *th = NULL;
+    struct trvm_render *kept = NULL, *fresh = NULL, *other = NULL;
+    int ok = portrait && a && b;
+    for (int f = 0; f < FRAMES && ok; f++) {
+        for (int y = 0; y < PH; y++)
+            for (int x = 0; x < PW; x++)
+                px_put(portrait, PW, x, y,
+                       (uint8_t)(x / 2 + (y & 15) * 4 + f * 9),
+                       (uint8_t)(y * 255 / PH), (uint8_t)((x * (y + f)) >> 6));
+        ok = trvm_jpeg_encode_video_frame(portrait, &jpeg[f], &len[f]) == 0;
+    }
+    ok = ok && open_overlay_theme("theme-splicer",
+                   "background = video /nonexistent.mp4\n[widgets]\n"
+                   STEP_WIDGETS, &th, &kept) == 0 &&
+         trvm_render_open(&fresh, th) == 0 && trvm_render_open(&other, th) == 0;
+    CHECK(ok, "splicer: fixtures build");
+    if (!ok)
+        goto out;
+
+    const size_t limits[3] = { (size_t)1 << 30, len[0] * 3, 0 };
+    static const char *what[3] = { "room for every frame",
+                                   "room for some frames", "no room" };
+    for (int l = 0; l < 3; l++) {
+        struct trvm_splicer *sp = NULL;
+        int same = trvm_splicer_open(&sp, FRAMES, limits[l]) == 0;
+        size_t most = 0;
+        for (int i = 0; i < STEPS && same; i++) {
+            struct trvm_snap snap;
+            step_snap(&snap, i / 2);     /* two frames for each change */
+            /* The splicer sees one overlay that is updated in place. The
+             * other result comes from an overlay that is redrawn in full:
+             * drawing a frame in between makes the renderer start over. */
+            const uint8_t *frame = NULL, *dirty = NULL;
+            const int f = i % FRAMES;
+            const uint8_t *got = NULL;
+            uint8_t *want = NULL;
+            size_t gl = 0, wl = 0;
+            same = trvm_render_update_overlay(kept, &snap) == 0 &&
+                   trvm_render_update_frame(fresh, &snap, &frame,
+                                            &dirty) == 0 &&
+                   trvm_render_update_overlay(fresh, &snap) == 0 &&
+                   trvm_splicer_frame(sp, (size_t)f, jpeg[f], len[f],
+                                      trvm_render_splice_plan(kept),
+                                      &got, &gl) == 0 &&
+                   trvm_jpeg_splice(jpeg[f], len[f],
+                                    trvm_render_splice_plan(fresh),
+                                    &want, &wl) == 0 &&
+                   trvm_jpeg_decode_wire(got, gl, a) == 0 &&
+                   trvm_jpeg_decode_wire(want, wl, b) == 0 &&
+                   memcmp(a, b, n) == 0;
+            free(want);
+            if (trvm_splicer_kept_bytes(sp) > most)
+                most = trvm_splicer_kept_bytes(sp);
+        }
+        char msg[128];
+        snprintf(msg, sizeof msg, "splicer: with %s, %d frames equal "
+                 "trvm_jpeg_splice", what[l], STEPS);
+        CHECK(same, msg);
+        snprintf(msg, sizeof msg, "splicer: with %s, stays in its memory "
+                 "limit", what[l]);
+        CHECK(most <= limits[l] && (most > 0) == (l < 2), msg);
+
+        /* The same frame with another overlay's plan: nothing kept from
+         * the first overlay may show. */
+        struct trvm_snap snap;
+        step_snap(&snap, 3);
+        const uint8_t *got = NULL;
+        uint8_t *want = NULL;
+        size_t gl = 0, wl = 0;
+        if (l == 0) {
+            same = trvm_render_update_overlay(other, &snap) == 0 &&
+                   trvm_splicer_frame(sp, 0, jpeg[0], len[0],
+                                      trvm_render_splice_plan(other),
+                                      &got, &gl) == 0 &&
+                   trvm_jpeg_splice(jpeg[0], len[0],
+                                    trvm_render_splice_plan(other),
+                                    &want, &wl) == 0 &&
+                   trvm_jpeg_decode_wire(got, gl, a) == 0 &&
+                   trvm_jpeg_decode_wire(want, wl, b) == 0 &&
+                   memcmp(a, b, n) == 0;
+            CHECK(same, "splicer: another overlay's plan starts afresh");
+            const uint8_t *again = NULL;
+            size_t al = 0;
+            CHECK(trvm_splicer_frame(sp, 0, jpeg[0], len[0],
+                                     trvm_render_splice_plan(other),
+                                     &again, &al) == 0 && al == gl &&
+                  trvm_jpeg_decode_wire(again, al, a) == 0 &&
+                  memcmp(a, b, n) == 0,
+                  "splicer: an unchanged overlay gives the same frame");
+        }
+        free(want);
+        CHECK(trvm_splicer_frame(sp, FRAMES, jpeg[0], len[0],
+                                 trvm_render_splice_plan(kept), &got,
+                                 &gl) == -1 &&
+              trvm_splicer_frame(sp, 0, (const uint8_t *)"\xFF\xD8", 2,
+                                 trvm_render_splice_plan(kept), &got,
+                                 &gl) == -1,
+              "splicer: a bad index and a bad frame are refused");
+        trvm_splicer_close(sp);
+    }
+out:
+    trvm_render_close(kept);
+    trvm_render_close(fresh);
+    trvm_render_close(other);
+    trvm_theme_free(th);
+    for (int f = 0; f < FRAMES; f++)
+        free(jpeg[f]);
+    free(portrait);
+    free(a);
+    free(b);
 }
 
 static void test_splice_opaque_color(void)
@@ -3372,6 +3614,8 @@ int main(void)
     test_jpeg_exif_orientation();
     test_field_gib_names();
     test_splice_opaque_color();
+    test_update_frame();
+    test_splicer();
     test_sampler_window();
     test_sampler_sources();
     test_theme_feature_parsing();
