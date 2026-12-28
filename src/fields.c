@@ -191,16 +191,14 @@ static int netdev_sample(unsigned long long *rx, unsigned long long *tx)
 
 static void uptime_sample(char *buf, size_t n)
 {
-    FILE *f = fopen("/proc/uptime", "r");
-    if (!f) { buf[0] = '\0'; return; }
-    double sec;
-    if (fscanf(f, "%lf", &sec) != 1) {
-        fclose(f);
+    /* The time since boot, counting time asleep: what /proc/uptime shows,
+     * without opening a file for every video frame. */
+    struct timespec ts;
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) {
         buf[0] = '\0';
         return;
     }
-    fclose(f);
-    long total_s = (long)sec;
+    long total_s = (long)ts.tv_sec;
     long d = total_s / 86400, rem = total_s % 86400;
     if (d > 0)
         snprintf(buf, n, "%ldd %02ld:%02ld", d, rem / 3600, (rem % 3600) / 60);
