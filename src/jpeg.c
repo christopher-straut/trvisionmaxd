@@ -715,7 +715,31 @@ struct trvm_splice_plan {
     size_t n;
     /* 1 for each MCU the plan holds, in raster order. */
     uint8_t touched[TRVM_WIRE_MCU_ROWS * TRVM_WIRE_MCU_COLS];
+    /* When each MCU of the overlay last changed, and the newest of those,
+     * as numbers from next_stamp. The splicer compares them with the
+     * stamp of a frame it has kept. */
+    uint64_t changed_at[TRVM_WIRE_MCU_ROWS * TRVM_WIRE_MCU_COLS];
+    uint64_t newest;
 };
+
+/* Counts up for every change to any plan, so a frame spliced with one
+ * plan is never taken for up to date with another. */
+static uint64_t next_stamp(void)
+{
+    static uint64_t last;
+    return ++last;
+}
+
+/* Stamp the MCUs marked in `changed` (NULL: all of them). */
+static void plan_stamp(struct trvm_splice_plan *p, const uint8_t *changed)
+{
+    const uint64_t now = next_stamp();
+    for (int i = 0; i < TRVM_WIRE_MCU_ROWS * TRVM_WIRE_MCU_COLS; i++)
+        if (!changed || changed[i]) {
+            p->changed_at[i] = now;
+            p->newest = now;
+        }
+}
 
 void trvm_splice_plan_free(struct trvm_splice_plan *p)
 {
@@ -817,6 +841,7 @@ int trvm_splice_plan_update(const uint8_t *base, const uint8_t *keep,
         p = calloc(1, sizeof *p);     /* an empty plan: no MCU touched */
         if (!p)
             return -1;
+        plan_stamp(p, NULL);
         *io = p;
     }
     /* Which MCUs hold widget pixels now. An MCU whose overlay pixels did
@@ -845,6 +870,7 @@ int trvm_splice_plan_update(const uint8_t *base, const uint8_t *keep,
                 plan_mcu(&p->mcus[k], base, keep);
             k++;
         }
+        plan_stamp(p, changed);
         return 0;
     }
 
@@ -874,6 +900,7 @@ int trvm_splice_plan_update(const uint8_t *base, const uint8_t *keep,
     p->mcus = mcus;
     p->n = n;
     memcpy(p->touched, now, sizeof now);
+    plan_stamp(p, changed);
     return 0;
 }
 
@@ -1536,18 +1563,173 @@ static unsigned bs_restart_interval(const uint8_t *j, size_t n)
     return 0;
 }
 
-/* The bitstream splice. Returns 0 with *out / *out_len, or -1 if the
- * frame doesn't have the expected layout and restart markers (the caller
- * then uses the coefficient path). */
+/* What the bitstream splice works out from a frame's headers, and its
+ * scratch memory. The frames of a clip nearly always have the same
+ * headers byte for byte, so the tables are kept from frame to frame. */
+struct bs_tables {
+    struct bs_frame   f;
+    struct aan_tables t[3];      /* Y, Cb, Cr                            */
+    uint8_t  headers[2048];      /* the headers f and t were made from   */
+    size_t   headers_len;        /* 0: none                              */
+    uint8_t *unstuffed;          /* one interval at a time               */
+    size_t   unstuffed_cap;
+};
+
+static void bs_tables_free(struct bs_tables *bt)
+{
+    free(bt->unstuffed);
+    bt->unstuffed = NULL;
+}
+
+/* Get the tables ready for a frame. Returns 0, or -1 if the frame isn't
+ * the layout the bitstream splice handles (or on OOM). */
+static int bs_tables_load(struct bs_tables *bt, const uint8_t *jpeg,
+                          size_t len)
+{
+    if (bt->unstuffed_cap < len + BS_PAD) {
+        free(bt->unstuffed);
+        bt->unstuffed_cap = 0;
+        bt->unstuffed = malloc(len + BS_PAD);
+        if (!bt->unstuffed)
+            return -1;
+        bt->unstuffed_cap = len + BS_PAD;
+    }
+    if (bt->headers_len && bt->headers_len < len &&
+        memcmp(bt->headers, jpeg, bt->headers_len) == 0)
+        return 0;
+    bt->headers_len = 0;
+    if (bs_parse(jpeg, len, &bt->f) != 0)
+        return -1;
+    for (int c = 0; c < 3; c++)
+        aan_tables_init(&bt->t[c], bt->f.q[bt->f.qtab[c]]);
+    if (bt->f.scan_start <= sizeof bt->headers) {
+        memcpy(bt->headers, jpeg, bt->f.scan_start);
+        bt->headers_len = bt->f.scan_start;
+    }
+    return 0;
+}
+
+/* Find where each restart interval of a frame starts. at[k] is the first
+ * byte of interval k, and at[nint] is the end of the EOI marker, so
+ * interval k with the marker after it is [at[k], at[k + 1]). Returns 0,
+ * or -1 if the markers aren't the expected ones. */
+static int bs_find_intervals(const struct bs_frame *f, const uint8_t *jpeg,
+                             size_t len, int nint, uint32_t *at)
+{
+    size_t e = f->scan_start;
+    for (int k = 0; k < nint; k++) {
+        at[k] = (uint32_t)e;
+        /* This interval's data runs to the next marker (RSTn, or EOI). */
+        for (;;) {
+            const uint8_t *ff = memchr(jpeg + e, 0xFF, len - e);
+            if (!ff || (size_t)(ff - jpeg) + 1 >= len)
+                return -1;
+            e = (size_t)(ff - jpeg);
+            if (jpeg[e + 1] != 0x00)
+                break;                                   /* a marker */
+            e += 2;
+        }
+        if (jpeg[e + 1] != (k == nint - 1 ? 0xD9 : 0xD0 + (k & 7)))
+            return -1;
+        e += 2;
+    }
+    at[nint] = (uint32_t)e;
+    return 0;
+}
+
+/* The restart intervals of a frame with a marker every
+ * TRVM_JPEG_RESTART_MCUS MCUs. Only such a frame is kept. */
+#define KEPT_INTS ((BS_MCUS + TRVM_JPEG_RESTART_MCUS - 1) / \
+                   TRVM_JPEG_RESTART_MCUS)
+
+/* A spliced frame that is kept until the clip shows it again. */
+struct kept_frame {
+    const uint8_t *src;          /* the frame without widgets            */
+    size_t   src_len;
+    uint64_t stamp;              /* the plan's newest stamp back then    */
+    uint8_t *jpeg;               /* the frame with widgets               */
+    size_t   len, cap;
+    uint32_t src_at[KEPT_INTS + 1];   /* see bs_find_intervals           */
+    uint32_t jpeg_at[KEPT_INTS + 1];
+};
+
+/*
+ * The bitstream splice, into `w` (whose old contents are dropped and
+ * whose memory is reused). With `kept`, an earlier splice of the same
+ * frame, every interval whose overlay hasn't changed since is copied from
+ * there. With `src_at` and `out_at` (room for BS_MCUS + 1 each), the
+ * intervals' places in the frame and in the result are written there.
+ *
+ * Returns the number of intervals, or -1 if the frame doesn't have the
+ * expected layout and restart markers.
+ */
+static int bs_splice(struct bs_tables *bt, const uint8_t *jpeg,
+                     size_t jpeg_len, const struct trvm_splice_plan *plan,
+                     const struct kept_frame *kept, uint32_t *src_at,
+                     uint32_t *out_at, struct bs_writer *w)
+{
+    w->len = 0;
+    w->acc = 0;
+    w->bits = 0;
+    w->oom = 0;
+    if (bs_tables_load(bt, jpeg, jpeg_len) != 0)
+        return -1;
+    const struct bs_frame *f = &bt->f;
+    const int restart = (int)f->restart;
+    const int nint = (BS_MCUS + restart - 1) / restart;
+    if (kept)
+        memcpy(src_at, kept->src_at, sizeof kept->src_at);
+    else if (bs_find_intervals(f, jpeg, jpeg_len, nint, src_at) != 0)
+        return -1;
+    const struct aan_tables *t[3] = { &bt->t[0], &bt->t[1], &bt->t[2] };
+
+    bs_reserve(w, jpeg_len + jpeg_len / 4);
+    bs_put_bytes(w, jpeg, f->scan_start);
+
+    const struct sp_mcu *next = plan ? plan->mcus : NULL;
+    const struct sp_mcu *plan_end = plan ? plan->mcus + plan->n : NULL;
+    for (int k = 0; k < nint; k++) {
+        const int mcu0 = k * restart;
+        const int mcu1 = mcu0 + restart < BS_MCUS ? mcu0 + restart : BS_MCUS;
+        out_at[k] = (uint32_t)w->len;
+
+        int current = kept != NULL;
+        for (int i = mcu0; i < mcu1 && current; i++)
+            current = plan->changed_at[i] <= kept->stamp;
+        if (current) {
+            bs_put_bytes(w, kept->jpeg + kept->jpeg_at[k],
+                         kept->jpeg_at[k + 1] - kept->jpeg_at[k]);
+            while (next < plan_end &&
+                   next->mr * BS_MCU_COLS + next->mc < mcu1)
+                next++;
+            continue;
+        }
+
+        const uint8_t *from = jpeg + src_at[k], *end = jpeg + src_at[k + 1];
+        if (next < plan_end && next->mr * BS_MCU_COLS + next->mc < mcu1) {
+            const size_t nb = bs_unstuff(from, end - 2, bt->unstuffed);
+            if (bs_redo_interval(f, bt->unstuffed, nb, mcu0, mcu1,
+                                 &next, plan_end, t, w) != 0)
+                return -1;
+            from = end - 2;                      /* the marker is left */
+        }
+        bs_put_bytes(w, from, (size_t)(end - from));
+    }
+    out_at[nint] = (uint32_t)w->len;
+    return w->oom ? -1 : nint;
+}
+
+/* The bitstream splice of a single frame. Returns 0 with *out / *out_len,
+ * or -1 if the caller should use the coefficient path. */
 static int splice_bitstream(const uint8_t *jpeg, size_t jpeg_len,
                             const struct trvm_splice_plan *plan,
                             uint8_t **out, size_t *out_len)
 {
-    /* Rewriting an interval costs more than libjpeg spends on the same
-     * MCUs, so the bitstream path only wins when widgets leave most
-     * intervals alone. Past 60% touched, the coefficient path is faster
-     * (measured on the packaged themes); both give identical pixels.
-     * Decide before any real work. */
+    /* Setting up for one frame and rewriting an interval costs more than
+     * libjpeg spends on the same MCUs, so here the bitstream path only
+     * wins when widgets leave most intervals alone. Past 60% touched, the
+     * coefficient path is faster (measured on the packaged themes); both
+     * give identical pixels. Decide before any real work. */
     const unsigned restart = bs_restart_interval(jpeg, jpeg_len);
     if (restart == 0)
         return -1;
@@ -1562,73 +1744,158 @@ static int splice_bitstream(const uint8_t *jpeg, size_t jpeg_len,
     if (touched_n * 10 > nint * 6)
         return -1;
 
-    struct bs_frame *f = malloc(sizeof *f);
-    uint8_t *unstuffed = malloc(jpeg_len + BS_PAD);  /* one interval at a time */
-    int rc = -1;
+    struct bs_tables *bt = calloc(1, sizeof *bt);
+    if (!bt)
+        return -1;
     struct bs_writer w = { 0 };
-    if (!f || !unstuffed)
-        goto done;
-    if (bs_parse(jpeg, jpeg_len, f) != 0 || f->restart != restart)
-        goto done;
-
-    struct aan_tables ty, tcb, tcr;
-    aan_tables_init(&ty, f->q[f->qtab[0]]);
-    aan_tables_init(&tcb, f->q[f->qtab[1]]);
-    aan_tables_init(&tcr, f->q[f->qtab[2]]);
-    const struct aan_tables *t[3] = { &ty, &tcb, &tcr };
-
-    bs_reserve(&w, jpeg_len + jpeg_len / 4);
-    bs_put_bytes(&w, jpeg, f->scan_start);
-
-    const struct sp_mcu *next = plan ? plan->mcus : NULL;
-    const struct sp_mcu *plan_end = plan ? plan->mcus + plan->n : NULL;
-    size_t pos = f->scan_start;
-    for (int k = 0; k < nint; k++) {
-        /* This interval's data runs to the next marker (RSTn, or EOI). */
-        size_t e = pos;
-        for (;;) {
-            const uint8_t *ff = memchr(jpeg + e, 0xFF, jpeg_len - e);
-            if (!ff || (size_t)(ff - jpeg) + 1 >= jpeg_len)
-                goto done;
-            e = (size_t)(ff - jpeg);
-            if (jpeg[e + 1] != 0x00)
-                break;                                   /* a marker */
-            e += 2;
-        }
-        const uint8_t marker = jpeg[e + 1];
-        const int last = k == nint - 1;
-        if (last ? marker != 0xD9 : marker != (0xD0 + (k & 7)))
-            goto done;
-
-        const int mcu0 = k * (int)f->restart;
-        int mcu1 = mcu0 + (int)f->restart;
-        if (mcu1 > BS_MCUS)
-            mcu1 = BS_MCUS;
-        const int touched = next && next < plan_end &&
-                            next->mr * BS_MCU_COLS + next->mc < mcu1;
-        if (touched) {
-            const size_t nb = bs_unstuff(jpeg + pos, jpeg + e, unstuffed);
-            if (bs_redo_interval(f, unstuffed, nb, mcu0, mcu1,
-                                 &next, plan_end, t, &w) != 0)
-                goto done;
-        } else {
-            bs_put_bytes(&w, jpeg + pos, e - pos);
-        }
-        const uint8_t mk[2] = { 0xFF, marker };
-        bs_put_bytes(&w, mk, 2);
-        pos = e + 2;
+    uint32_t src_at[BS_MCUS + 1], out_at[BS_MCUS + 1];
+    const int rc = bs_splice(bt, jpeg, jpeg_len, plan, NULL, src_at, out_at,
+                             &w);
+    bs_tables_free(bt);
+    free(bt);
+    if (rc < 0) {
+        free(w.buf);
+        return -1;
     }
-    if (w.oom)
-        goto done;
     *out = w.buf;
     *out_len = w.len;
-    w.buf = NULL;
-    rc = 0;
-done:
-    free(w.buf);
-    free(unstuffed);
-    free(f);
-    return rc;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Splicing a clip that loops                                          */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A clip shows the same frames over and over, and between two showings of
+ * a frame most of the overlay stays as it was: the labels, the panels,
+ * the clock's digits but one. So the splicer keeps every frame it has
+ * spliced. When the clip comes around to that frame again, only the
+ * restart intervals whose overlay changed since are made again, from the
+ * original frame, and the others are copied from the kept one.
+ *
+ * Nothing is ever spliced onto a spliced frame, so the picture is the
+ * same as from trvm_jpeg_splice however long the clip has been running.
+ */
+struct trvm_splicer {
+    struct bs_tables bt;
+    struct bs_writer w;
+    struct kept_frame **kept;    /* [n_frames], NULL where none is kept   */
+    size_t n_frames;
+    size_t kept_bytes, max_bytes;
+};
+
+int trvm_splicer_open(struct trvm_splicer **out, size_t n_frames,
+                      size_t max_bytes)
+{
+    struct trvm_splicer *s = calloc(1, sizeof *s);
+    *out = NULL;
+    if (!s)
+        return -1;
+    s->kept = calloc(n_frames ? n_frames : 1, sizeof *s->kept);
+    if (!s->kept) {
+        free(s);
+        return -1;
+    }
+    s->n_frames = n_frames;
+    s->max_bytes = max_bytes;
+    *out = s;
+    return 0;
+}
+
+static void kept_drop(struct trvm_splicer *s, size_t index)
+{
+    struct kept_frame *k = s->kept[index];
+    if (!k)
+        return;
+    s->kept_bytes -= sizeof *k + k->cap;
+    free(k->jpeg);
+    free(k);
+    s->kept[index] = NULL;
+}
+
+void trvm_splicer_close(struct trvm_splicer *s)
+{
+    if (!s)
+        return;
+    for (size_t i = 0; i < s->n_frames; i++)
+        kept_drop(s, i);
+    free(s->kept);
+    free(s->w.buf);
+    bs_tables_free(&s->bt);
+    free(s);
+}
+
+size_t trvm_splicer_kept_bytes(const struct trvm_splicer *s)
+{
+    return s->kept_bytes;
+}
+
+/* Keep the frame just spliced (in s->w), if there is room for it. */
+static void kept_store(struct trvm_splicer *s, size_t index,
+                       const uint8_t *src, size_t src_len, uint64_t stamp,
+                       const uint32_t *src_at, const uint32_t *jpeg_at)
+{
+    struct kept_frame *k = s->kept[index];
+    if (!k || k->cap < s->w.len) {
+        /* A little slack, so a frame that grows by a few bytes (one more
+         * digit) doesn't need new memory. */
+        const size_t cap = s->w.len + s->w.len / 16;
+        kept_drop(s, index);
+        if (s->kept_bytes + sizeof *k + cap > s->max_bytes)
+            return;
+        k = malloc(sizeof *k);
+        uint8_t *buf = malloc(cap);
+        if (!k || !buf) {
+            free(k);
+            free(buf);
+            return;
+        }
+        k->jpeg = buf;
+        k->cap = cap;
+        s->kept[index] = k;
+        s->kept_bytes += sizeof *k + cap;
+    }
+    k->src = src;
+    k->src_len = src_len;
+    k->stamp = stamp;
+    memcpy(k->jpeg, s->w.buf, s->w.len);
+    k->len = s->w.len;
+    memcpy(k->src_at, src_at, sizeof k->src_at);
+    memcpy(k->jpeg_at, jpeg_at, sizeof k->jpeg_at);
+}
+
+int trvm_splicer_frame(struct trvm_splicer *s, size_t index,
+                       const uint8_t *jpeg, size_t jpeg_len,
+                       const struct trvm_splice_plan *plan,
+                       const uint8_t **out, size_t *out_len)
+{
+    *out = NULL;
+    *out_len = 0;
+    if (!plan || index >= s->n_frames)
+        return -1;
+    struct kept_frame *k = s->kept[index];
+    if (k && (k->src != jpeg || k->src_len != jpeg_len)) {
+        kept_drop(s, index);
+        k = NULL;
+    }
+    if (k && plan->newest <= k->stamp) {
+        *out = k->jpeg;
+        *out_len = k->len;
+        return 0;
+    }
+    uint32_t src_at[BS_MCUS + 1], out_at[BS_MCUS + 1];
+    const int nint = bs_splice(&s->bt, jpeg, jpeg_len, plan, k, src_at,
+                               out_at, &s->w);
+    if (nint < 0) {
+        kept_drop(s, index);
+        return -1;
+    }
+    if (nint == KEPT_INTS)
+        kept_store(s, index, jpeg, jpeg_len, plan->newest, src_at, out_at);
+    *out = s->w.buf;
+    *out_len = s->w.len;
+    return 0;
 }
 
 int trvm_jpeg_splice(const uint8_t *jpeg, size_t jpeg_len,
@@ -1733,7 +2000,7 @@ int trvm_jpeg_splice(const uint8_t *jpeg, size_t jpeg_len,
  *
  * So the encoder keeps the last JPEG and a 64-bit hash of every MCU of
  * the picture that JPEG holds. For a new picture the encoder hashes the
- * MCUs again. Where no hash changed, the last JPEG is still right. Where
+ * MCUs again (those the caller says may have changed). Where no hash changed, the last JPEG is still right. Where
  * a few changed, those MCUs are transformed from their new pixels and
  * written into the last JPEG by the bitstream splice above, which
  * rewrites only the restart intervals they sit in. Where much changed
@@ -1754,11 +2021,13 @@ int trvm_jpeg_splice(const uint8_t *jpeg, size_t jpeg_len,
 
 struct trvm_still {
     uint8_t *jpeg;             /* the last picture, encoded            */
-    size_t   len;
+    size_t   len, jpeg_cap;
     int      valid;            /* jpeg and hash describe one picture   */
     uint64_t hash[BS_MCUS];    /* per MCU of that picture, raster order */
     struct trvm_splice_plan plan;  /* scratch: the changed MCUs        */
     size_t   cap;              /* entries allocated in plan.mcus       */
+    struct bs_tables bt;       /* the bitstream splice's tables        */
+    struct bs_writer w;        /* and its output, reused every time    */
 };
 
 int trvm_still_open(struct trvm_still **out)
@@ -1773,35 +2042,35 @@ void trvm_still_close(struct trvm_still *s)
         return;
     free(s->jpeg);
     free(s->plan.mcus);
+    free(s->w.buf);
+    bs_tables_free(&s->bt);
     free(s);
 }
 
 /*
- * Hash every MCU of the wire picture, read from the upright portrait.
- * Wire (row y, col x) is portrait (row 853 - x, col y), so one portrait
- * row is one wire column, and 16 portrait pixels in a row (48 bytes) are
- * one MCU's share of that column. Each MCU takes in its 16 portrait rows
- * in turn (6 for the last, narrower wire column), eight bytes at a time.
+ * Hash one MCU of the wire picture, read from the upright portrait.
+ * Wire (row y, col x) is portrait (row 853 - x, col y), so 16 portrait
+ * pixels in a row (48 bytes) are the MCU's share of one wire column. The
+ * hash takes in the MCU's 16 portrait rows in turn (6 for the last,
+ * narrower wire column), eight bytes at a time.
  */
-static void still_hash_mcus(const uint8_t *portrait, uint64_t *hash)
+static uint64_t still_hash_mcu(const uint8_t *portrait, int mr, int mc)
 {
     const uint64_t mult = 0x9E3779B97F4A7C15ull;
-    for (int i = 0; i < BS_MCUS; i++)
-        hash[i] = mult;
-    for (int py = 0; py < TRVM_PORTRAIT_H; py++) {
-        const int mc = (TRVM_PORTRAIT_H - 1 - py) / 16;
-        const uint8_t *row = portrait + (size_t)py * TRVM_PORTRAIT_W * 3;
-        for (int mr = 0; mr < BS_MCU_ROWS; mr++, row += 48) {
-            uint64_t h = hash[mr * BS_MCU_COLS + mc];
-            for (int k = 0; k < 48; k += 8) {
-                uint64_t w;
-                memcpy(&w, row + k, sizeof w);
-                h = (h ^ w) * mult;
-                h ^= h >> 29;
-            }
-            hash[mr * BS_MCU_COLS + mc] = h;
+    const size_t stride = (size_t)TRVM_PORTRAIT_W * 3;
+    const int bottom = TRVM_PORTRAIT_H - 1 - 16 * mc;
+    const int top = bottom > 15 ? bottom - 15 : 0;
+    uint64_t h = mult;
+    for (int py = top; py <= bottom; py++) {
+        const uint8_t *row = portrait + (size_t)py * stride + (size_t)mr * 48;
+        for (int k = 0; k < 48; k += 8) {
+            uint64_t w;
+            memcpy(&w, row + k, sizeof w);
+            h = (h ^ w) * mult;
+            h ^= h >> 29;
         }
     }
+    return h;
 }
 
 /*
@@ -1880,25 +2149,33 @@ static int still_patch(struct trvm_still *s, const uint8_t *portrait,
     }
     s->plan.n = k;
 
-    uint8_t *out = NULL;
-    size_t out_len = 0;
-    if (splice_bitstream(s->jpeg, s->len, &s->plan, &out, &out_len) != 0)
+    uint32_t src_at[BS_MCUS + 1], out_at[BS_MCUS + 1];
+    if (bs_splice(&s->bt, s->jpeg, s->len, &s->plan, NULL, src_at, out_at,
+                  &s->w) < 0 ||
+        s->w.len > (size_t)TRVM_JPEG_PAYLOAD_CAP)
         return -1;
-    if (out_len > (size_t)TRVM_JPEG_PAYLOAD_CAP) {
-        free(out);
-        return -1;
-    }
-    free(s->jpeg);
-    s->jpeg = out;
-    s->len = out_len;
+    /* The new JPEG takes the old one's place, and the old one's memory is
+     * the output of the next patch. */
+    uint8_t *old = s->jpeg;
+    s->jpeg = s->w.buf;
+    s->len = s->w.len;
+    s->w.buf = old;
+    s->w.len = 0;
+    const size_t cap = s->jpeg_cap;
+    s->jpeg_cap = s->w.cap;
+    s->w.cap = cap;
     return 0;
 }
 
 int trvm_still_encode(struct trvm_still *s, const uint8_t *portrait,
+                      const uint8_t *dirty,
                       const uint8_t **jpeg, size_t *jpeg_len)
 {
     uint64_t hash[BS_MCUS];
-    still_hash_mcus(portrait, hash);
+    for (int i = 0; i < BS_MCUS; i++)
+        hash[i] = (s->valid && dirty && !dirty[i])
+            ? s->hash[i]
+            : still_hash_mcu(portrait, i / BS_MCU_COLS, i % BS_MCU_COLS);
 
     size_t n_changed = 0;
     for (int i = 0; s->valid && i < BS_MCUS; i++)
@@ -1916,7 +2193,7 @@ int trvm_still_encode(struct trvm_still *s, const uint8_t *portrait,
         }
         free(s->jpeg);
         s->jpeg = buf;
-        s->len = len;
+        s->len = s->jpeg_cap = len;
         s->valid = 1;
     }
     memcpy(s->hash, hash, sizeof hash);

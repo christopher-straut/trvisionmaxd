@@ -42,6 +42,22 @@ void trvm_render_close(struct trvm_render *r);
 int  trvm_render_frame(struct trvm_render *r, struct trvm_snap *snap,
                        uint8_t *portrait);
 
+/*
+ * The same picture as trvm_render_frame, for a caller that shows one
+ * after another. The renderer keeps the picture and paints only the
+ * widgets that look different from the call before.
+ *
+ * On return *portrait is the renderer's own picture (upright RGB), and
+ * *dirty has one byte per MCU in raster order of the wire picture
+ * (TRVM_WIRE_MCU_ROWS x TRVM_WIRE_MCU_COLS): 0 where no pixel changed
+ * since the call before, for trvm_still_encode. Both stay valid until the
+ * next call that takes `r`. Returns 0 or TRVM_ERR_NO_MEM.
+ */
+int  trvm_render_update_frame(struct trvm_render *r,
+                              const struct trvm_snap *snap,
+                              const uint8_t **portrait,
+                              const uint8_t **dirty);
+
 /* Paint only the widgets (theme line order) over whatever `portrait`
  * already holds. trvm_render_frame is background + this. */
 void trvm_render_widgets(struct trvm_render *r, struct trvm_snap *snap,

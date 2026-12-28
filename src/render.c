@@ -37,58 +37,63 @@
 /* Background                                                          */
 /* ------------------------------------------------------------------ */
 
-/* Copy the first row of the portrait into every row below. */
-static void repeat_first_row(uint8_t *buf)
+/* The color a share t (0..1) of the way from a to b. */
+static struct trvm_color mix_color(struct trvm_color a, struct trvm_color b,
+                                   double t)
+{
+    const struct trvm_color c = {
+        (uint8_t)(a.r + (b.r - a.r) * t),
+        (uint8_t)(a.g + (b.g - a.g) * t),
+        (uint8_t)(a.b + (b.b - a.b) * t),
+    };
+    return c;
+}
+
+static void fill_rect(uint8_t *buf, int x, int y, int bw, int bh,
+                      const struct trvm_color c);
+
+/*
+ * Draw the background inside the rectangle [x0, x1) x [y0, y1): the
+ * picture if there is one, else the gradient, else one color. (A video
+ * background is composited by the daemon via the overlay path. If the
+ * video failed, its theme gets the default color here.)
+ *
+ * A vertical gradient (the default) runs from c1 at the top to c2 at the
+ * bottom, a horizontal one from c1 at the left to c2 at the right. The
+ * color depends on one coordinate only, so the blend is worked out once
+ * per row or once per column.
+ */
+static void draw_background(const struct trvm_bg *bg, const uint8_t *img,
+                            uint8_t *buf, int x0, int y0, int x1, int y1)
 {
     const size_t stride = (size_t)TRVM_PORTRAIT_W * 3;
-    for (int y = 1; y < TRVM_PORTRAIT_H; y++)
-        memcpy(buf + (size_t)y * stride, buf, stride);
-}
-
-/* Fill one row of the portrait with one color. */
-static void fill_row(uint8_t *row, uint8_t r, uint8_t g, uint8_t b)
-{
-    for (int x = 0; x < TRVM_PORTRAIT_W; x++) {
-        row[x * 3 + 0] = r;
-        row[x * 3 + 1] = g;
-        row[x * 3 + 2] = b;
-    }
-}
-
-/* Solid fill across the whole portrait. */
-static void fill_color(uint8_t *buf, const struct trvm_color c)
-{
-    fill_row(buf, c.r, c.g, c.b);
-    repeat_first_row(buf);
-}
-
-/* Two-stop linear gradient. Vertical (default) is top (row 0) c1 -> bottom
- * c2; horizontal is left (col 0) c1 -> right c2. The blend coefficient is a
- * 0..1 lerp of the position along the axis.
- *
- * The color depends on one coordinate only, so the blend is worked out
- * once per row (vertical) or once per column (horizontal) and copied
- * along the other axis. This runs for every frame of a still theme. */
-static void fill_gradient(uint8_t *buf, const struct trvm_color a,
-                          const struct trvm_color b, int horizontal)
-{
-    if (horizontal) {
-        for (int x = 0; x < TRVM_PORTRAIT_W; x++) {
-            const double t = (double)x / (TRVM_PORTRAIT_W - 1);
-            buf[x * 3 + 0] = (uint8_t)(a.r + (b.r - a.r) * t);
-            buf[x * 3 + 1] = (uint8_t)(a.g + (b.g - a.g) * t);
-            buf[x * 3 + 2] = (uint8_t)(a.b + (b.b - a.b) * t);
-        }
-        repeat_first_row(buf);
+    const size_t at = (size_t)x0 * 3, n = (size_t)(x1 - x0) * 3;
+    if (x1 <= x0 || y1 <= y0)
+        return;
+    if (bg->kind == TRVM_BG_IMAGE && img) {
+        /* Cover-scaled to exactly the portrait size: copied 1:1. */
+        for (int y = y0; y < y1; y++)
+            memcpy(buf + (size_t)y * stride + at,
+                   img + (size_t)y * stride + at, n);
         return;
     }
-    for (int y = 0; y < TRVM_PORTRAIT_H; y++) {
-        const double t = (double)y / (TRVM_PORTRAIT_H - 1);
-        fill_row(buf + (size_t)y * TRVM_PORTRAIT_W * 3,
-                 (uint8_t)(a.r + (b.r - a.r) * t),
-                 (uint8_t)(a.g + (b.g - a.g) * t),
-                 (uint8_t)(a.b + (b.b - a.b) * t));
+    if (bg->kind == TRVM_BG_GRADIENT && !bg->horizontal) {
+        for (int y = y0; y < y1; y++)
+            fill_rect(buf, x0, y, x1 - x0, 1,
+                      mix_color(bg->c1, bg->c2,
+                                (double)y / (TRVM_PORTRAIT_H - 1)));
+        return;
     }
+    /* Every row is the same: draw the first and copy it down. */
+    for (int x = x0; x < x1; x++)
+        fill_rect(buf, x, y0, 1, 1,
+                  bg->kind == TRVM_BG_GRADIENT
+                      ? mix_color(bg->c1, bg->c2,
+                                  (double)x / (TRVM_PORTRAIT_W - 1))
+                      : bg->c1);
+    const uint8_t *first = buf + (size_t)y0 * stride + at;
+    for (int y = y0 + 1; y < y1; y++)
+        memcpy(buf + (size_t)y * stride + at, first, n);
 }
 
 /*
@@ -182,14 +187,45 @@ struct graph_hist {
     unsigned long seq;           /* snapshot seq of the newest point */
 };
 
+/*
+ * How a widget looks for one snapshot: everything its painter takes from
+ * the data. Two snapshots that give a widget the same look give it the
+ * same pixels, so comparing looks tells which widgets to paint again.
+ * The struct is zeroed before it is filled in, and compared with memcmp.
+ */
+struct look {
+    enum { LOOK_HIDDEN = 0,    /* no value: nothing is drawn          */
+           LOOK_SHOWN,
+           LOOK_NO_VALUE       /* a bar without a value: only a track */
+    }       state;
+    struct trvm_color color;   /* text, or a bar's fill               */
+    int     fill_w;            /* a bar's filled width in px          */
+    size_t  main_len;          /* text: see struct line_split         */
+    size_t  small_at;          /* text: where a small AM/PM starts, or
+                                * 0 for none                          */
+    unsigned long seq;         /* a graph's newest sample             */
+    char    text[96];          /* text, or the value on a bar         */
+};
+
+/* A widget's reach: the pixels [x0, x1) x [y0, y1) it can draw on. */
+struct reach { int x0, y0, x1, y1; };
+
 struct trvm_render {
     const struct trvm_theme *theme; /* caller keeps valid until close()  */
     struct trvm_font        *font;
     uint8_t                 *bg_img; /* decoded cover-scaled background  */
-    /* 1 for each widget that has been painted into bg_img for good, and
-     * so is left out of every frame (see bake_static_widgets). */
-    uint8_t                 *baked;
-    int                      bake_done;
+    struct reach            *reach;  /* per widget                       */
+    /* 1 for each widget that never changes and can be painted into what
+     * lies under the others, once (see find_bakeable). */
+    uint8_t                 *bakeable;
+    int                      bg_baked; /* bg_img holds those widgets     */
+    /* What the kept drawing (frame, or the ov_* overlay) shows now: the
+     * look of each widget, and which of the two it is. */
+    struct look             *looks;
+    uint8_t                 *picked; /* scratch: the widgets to repaint  */
+    enum { DRAWN_NOTHING = 0, DRAWN_FRAME, DRAWN_OVERLAY } drawn;
+    uint8_t                 *frame;  /* trvm_render_update_frame's picture */
+    uint8_t dirty[TRVM_WIRE_MCU_ROWS * TRVM_WIRE_MCU_COLS];
     struct text_cache      *text_caches; /* one per widget, [n_widgets]   */
     struct trvm_font      **wfonts;  /* per widget: its font (shared)      */
     uint8_t                *wfont_owned; /* 1 where wfonts[i] is closed here */
@@ -197,15 +233,14 @@ struct trvm_render {
 
     /* Widget overlay for video backgrounds (see trvm_render_update_overlay).
      * All NULL until first use. */
-    uint8_t *ov_black;      /* portrait scratch: widgets painted over black */
-    uint8_t *ov_white;      /* portrait scratch: widgets painted over white */
+    uint8_t *ov_black;      /* portrait: the widgets painted over black  */
+    uint8_t *ov_white;      /* portrait: the widgets painted over white  */
+    uint8_t *ov_black0;     /* ov_black and ov_white with only the       */
+    uint8_t *ov_white0;     /* bakeable widgets on them                  */
     uint8_t *ov_base;       /* wire layout: widget color premultiplied by
                              * coverage (== the over-black render)        */
     uint8_t *ov_keep;       /* wire layout: per-channel background weight
                              * 0..255 (== white render - black render)    */
-    /* 1 for each portrait row (a wire column) where ov_base / ov_keep
-     * hold widget pixels. Every other row is base 0, keep 255. */
-    uint8_t  ov_row_used[TRVM_PORTRAIT_H];
     /* The overlay digested for the coefficient splice (jpeg.h). The plan
      * matches ov_base / ov_keep while ov_plan_ok is 1 (a NULL plan then
      * means an overlay without widget pixels). */
@@ -235,6 +270,20 @@ static int theme_file_path(const struct trvm_theme *th, const char *file,
     int len = (file[0] == '/') ? snprintf(out, n, "%s", file)
                                : snprintf(out, n, "%s/%s", th->dir, file);
     return (len >= 0 && (size_t)len < n) ? 0 : -1;
+}
+
+static void find_bakeable(struct trvm_render *r);
+
+static void free_overlay(struct trvm_render *r)
+{
+    free(r->ov_black);
+    free(r->ov_white);
+    free(r->ov_black0);
+    free(r->ov_white0);
+    free(r->ov_base);
+    free(r->ov_keep);
+    r->ov_black = r->ov_white = r->ov_black0 = r->ov_white0 = NULL;
+    r->ov_base = r->ov_keep = NULL;
 }
 
 int trvm_render_open(struct trvm_render **out, const struct trvm_theme *theme)
@@ -274,9 +323,12 @@ int trvm_render_open(struct trvm_render **out, const struct trvm_theme *theme)
         r->wfonts = calloc((size_t)n, sizeof *r->wfonts);
         r->wfont_owned = calloc((size_t)n, 1);
         r->hist = calloc((size_t)n, sizeof *r->hist);
-        r->baked = calloc((size_t)n, 1);
+        r->reach = calloc((size_t)n, sizeof *r->reach);
+        r->bakeable = calloc((size_t)n, 1);
+        r->looks = calloc((size_t)n, sizeof *r->looks);
+        r->picked = calloc((size_t)n, 1);
         if (!r->text_caches || !r->wfonts || !r->wfont_owned || !r->hist ||
-            !r->baked) {
+            !r->reach || !r->bakeable || !r->looks || !r->picked) {
             rc = TRVM_ERR_NO_MEM;
             goto fail;
         }
@@ -315,6 +367,8 @@ int trvm_render_open(struct trvm_render **out, const struct trvm_theme *theme)
         }
     }
 
+    find_bakeable(r);
+
     /* Background image, if the theme wants one, is decoded and cover-scaled
      * once here (not per frame). */
     if (theme->bg.kind == TRVM_BG_IMAGE) {
@@ -350,12 +404,13 @@ void trvm_render_close(struct trvm_render *r)
     if (r->font)
         trvm_font_close(r->font);
     free(r->bg_img);
-    free(r->baked);
+    free(r->reach);
+    free(r->bakeable);
+    free(r->looks);
+    free(r->picked);
+    free(r->frame);
     free_text_caches(r);
-    free(r->ov_black);
-    free(r->ov_white);
-    free(r->ov_base);
-    free(r->ov_keep);
+    free_overlay(r);
     trvm_splice_plan_free(r->ov_plan);
     free(r);
 }
@@ -386,18 +441,28 @@ static void box_px(const struct trvm_widget *w, int *x, int *y, int *bw,
     if (*y + *bh > TRVM_PORTRAIT_H) *bh = TRVM_PORTRAIT_H - *y;
 }
 
-/* Paint a solid rectangle at (x,y) of size (bw,bh), clipping to the buffer. */
+/* Paint a solid rectangle at (x,y) of size (bw,bh), clipping to the buffer.
+ * The first 16 pixels are written one by one and then copied along the
+ * row, and the finished row is copied down. */
 static void fill_rect(uint8_t *buf, int x, int y, int bw, int bh,
                       const struct trvm_color c)
 {
-    for (int py = y; py < y + bh && py < TRVM_PORTRAIT_H; py++) {
-        for (int px = x; px < x + bw && px < TRVM_PORTRAIT_W; px++) {
-            uint8_t *p = buf + ((size_t)py * TRVM_PORTRAIT_W + px) * 3;
-            p[0] = c.r;
-            p[1] = c.g;
-            p[2] = c.b;
-        }
+    const int x1 = x + bw < TRVM_PORTRAIT_W ? x + bw : TRVM_PORTRAIT_W;
+    const int y1 = y + bh < TRVM_PORTRAIT_H ? y + bh : TRVM_PORTRAIT_H;
+    if (x1 <= x || y1 <= y)
+        return;
+    const size_t stride = (size_t)TRVM_PORTRAIT_W * 3;
+    const size_t n = (size_t)(x1 - x) * 3;
+    uint8_t *first = buf + (size_t)y * stride + (size_t)x * 3;
+    for (size_t i = 0; i < n && i < 48; i += 3) {
+        first[i + 0] = c.r;
+        first[i + 1] = c.g;
+        first[i + 2] = c.b;
     }
+    for (size_t i = 48; i < n; i += 48)
+        memcpy(first + i, first, n - i < 48 ? n - i : 48);
+    for (int py = y + 1; py < y1; py++)
+        memcpy(first + (size_t)(py - y) * stride, first, n);
 }
 
 /* Produce the display string for a widget's field at `scale`. `fmt` is the
@@ -618,6 +683,14 @@ static inline void blend_px(uint8_t *p, uint8_t a, struct trvm_color c)
     p[2] = (uint8_t)(((255 - a) * p[2] + a * c.b) / 255);
 }
 
+/* Are the 16 pixels at p all zero? */
+static int blank16(const uint8_t *p)
+{
+    uint64_t w[6];
+    memcpy(w, p, sizeof w);
+    return (w[0] | w[1] | w[2] | w[3] | w[4] | w[5]) == 0;
+}
+
 /* Blit a widget's cached strip onto the portrait at its box (x, y). An opaque
  * strip holds the final color per pixel (bg + glyph), so the strip copies over
  * the box row by row. A coverage strip holds the glyph coverage (white-on-black
@@ -642,6 +715,13 @@ static void text_cache_blit(uint8_t *dst, int x, int y,
         const uint8_t *shrow = (tc->sd && py >= tc->sd)
                                    ? srow - (size_t)tc->sd * sstride : NULL;
         for (int px_ = 0; px_ < tc->w; px_++) {
+            /* Most of a strip is blank: step over 16 pixels at a time. */
+            while (px_ + 16 <= tc->w && blank16(srow + (size_t)px_ * 3) &&
+                   (!shrow || (px_ >= tc->sd &&
+                               blank16(shrow + (size_t)(px_ - tc->sd) * 3))))
+                px_ += 16;
+            if (px_ == tc->w)
+                break;
             uint8_t *p = drow + (size_t)px_ * 3;
             if (shrow && px_ >= tc->sd) {
                 const uint8_t sa = shrow[(size_t)(px_ - tc->sd) * 3];
@@ -691,57 +771,65 @@ static int widget_px(const struct trvm_font *font, const struct trvm_widget *w,
     return fit_scale(font, text, sp, bw, bh, w->scale) * 16;
 }
 
-static void paint_text(struct trvm_render *r, const struct trvm_widget *w,
-                       int idx, struct trvm_snap *snap, uint8_t *buf)
+static void look_text(const struct trvm_widget *w,
+                      const struct trvm_snap *snap, struct look *lk)
 {
-    int x, y, bw, bh;
-    box_px(w, &x, &y, &bw, &bh);
-
-    char text[96];
-    struct trvm_color fg = w->fg;
+    char *text = lk->text;
+    const size_t n = sizeof lk->text;
+    lk->color = w->fg;
     /* A literal `text="..."` widget has an empty `field`; its content is
      * static and always present (the fallback rule is for absent fields). */
     if (!w->field[0]) {
-        snprintf(text, sizeof text, "%s", w->text);
+        snprintf(text, n, "%s", w->text);
     } else if (strcmp(w->field, "time") == 0) {
         if (!widget_time_text(snap, w->format_set ? w->format : NULL,
-                              text, sizeof text)) {
+                              text, n)) {
             if (w->fallback == TRVM_FB_HIDE) return; /* absent -> skip */
-            snprintf(text, sizeof text, "n/a");
+            snprintf(text, n, "n/a");
         }
     } else {
         if (!widget_text(snap, w->field, w->format_set ? w->format : NULL,
-                         w->unit_set ? w->unit : "",
-                         text, sizeof text)) {
+                         w->unit_set ? w->unit : "", text, n)) {
             if (w->fallback == TRVM_FB_HIDE) return; /* absent -> skip */
-            snprintf(text, sizeof text, "n/a");
+            snprintf(text, n, "n/a");
         } else if (w->warn_set || w->crit_set) {
             struct trvm_field_ref ref = trvm_field_lookup(snap, w->field);
             if (ref.present && ref.kind == TRVM_FIELD_NUM)
-                fg = level_color(w, ref.num, w->fg);
+                lk->color = level_color(w, ref.num, w->fg);
         }
     }
-
-    struct trvm_font *font = r->wfonts[idx];
     const struct line_split sp = ampm_split(w, snap, text);
-    const int px = widget_px(font, w, text, sp, bw, bh);
-    struct text_cache *tc = &r->text_caches[idx];
-    text_cache_ensure(tc, font, text, sp, px, bw, bh, w->align,
-                      w->bg_set, w->bg, fg, w->shadow_set, w->shadow);
-    text_cache_blit(buf, x, y, tc, fg, w->shadow);
+    lk->main_len = sp.main_len;
+    lk->small_at = sp.small ? (size_t)(sp.small - text) : 0;
+    lk->state = LOOK_SHOWN;
 }
 
-static void paint_bar(struct trvm_render *r, const struct trvm_widget *w,
-                      int idx, struct trvm_snap *snap, uint8_t *buf)
+static void paint_text(struct trvm_render *r, const struct trvm_widget *w,
+                       int idx, const struct look *lk, uint8_t *buf)
+{
+    int x, y, bw, bh;
+    box_px(w, &x, &y, &bw, &bh);
+    struct trvm_font *font = r->wfonts[idx];
+    const struct line_split sp = {
+        lk->main_len, lk->small_at ? lk->text + lk->small_at : NULL
+    };
+    const int px = widget_px(font, w, lk->text, sp, bw, bh);
+    struct text_cache *tc = &r->text_caches[idx];
+    text_cache_ensure(tc, font, lk->text, sp, px, bw, bh, w->align,
+                      w->bg_set, w->bg, lk->color, w->shadow_set, w->shadow);
+    text_cache_blit(buf, x, y, tc, lk->color, w->shadow);
+}
+
+static void look_bar(const struct trvm_widget *w,
+                     const struct trvm_snap *snap, struct look *lk)
 {
     int x, y, bw, bh;
     box_px(w, &x, &y, &bw, &bh);
 
     struct trvm_field_ref ref = trvm_field_lookup(snap, w->field);
     if (!ref.present) {
-        if (w->fallback == TRVM_FB_HIDE) return;   /* absent -> skip */
-        /* n/a: draw the empty track only (no fill). */
-        fill_rect(buf, x, y, bw, bh, w->track);
+        /* absent: skip the widget, or draw the empty track only */
+        lk->state = w->fallback == TRVM_FB_HIDE ? LOOK_HIDDEN : LOOK_NO_VALUE;
         return;
     }
 
@@ -757,23 +845,38 @@ static void paint_bar(struct trvm_render *r, const struct trvm_widget *w,
     if (frac < 0.0) frac = 0.0;
     if (frac > 1.0) frac = 1.0;
 
-    int fw = (int)(frac * (double)bw + 0.5); /* filled width */
+    lk->state = LOOK_SHOWN;
+    lk->fill_w = (int)(frac * (double)bw + 0.5);
+    /* The fill has the threshold color for the (unclamped) value. */
+    lk->color = level_color(w, ref.num, w->fill);
 
-    /* Track first (full box), then the fill on top from the left, in the
-     * threshold color for the (unclamped) value. */
+    /* The overlay text is the (already clamped) value in the widget's
+     * format, with an optional unit= suffix: "53" for the default,
+     * "42.7" for %.1f, "12 MB/s" for unit=mb. trvm_format_rate applies
+     * the format, then appends the unit. A text that doesn't fit is left
+     * out. */
+    char text[64];
+    if (w->overlay &&
+        trvm_format_rate(v, w->format_set ? w->format : NULL,
+                         w->unit_set ? w->unit : "", text, sizeof text))
+        snprintf(lk->text, sizeof lk->text, "%s", text);
+}
+
+static void paint_bar(struct trvm_render *r, const struct trvm_widget *w,
+                      int idx, const struct look *lk, uint8_t *buf)
+{
+    int x, y, bw, bh;
+    box_px(w, &x, &y, &bw, &bh);
+
+    /* Track first (full box), then the fill on top from the left. */
     fill_rect(buf, x, y, bw, bh, w->track);
-    fill_rect(buf, x, y, fw, bh, level_color(w, ref.num, w->fill));
+    if (lk->state == LOOK_NO_VALUE)
+        return;
+    const int fw = lk->fill_w;
+    fill_rect(buf, x, y, fw, bh, lk->color);
 
-    if (w->overlay) {
-        char text[64];
-        /* The overlay text is the (already clamped) value in the widget's
-         * format, with an optional unit= suffix: "53" for the default,
-         * "42.7" for %.1f, "12 MB/s" for unit=mb. trvm_format_rate
-         * applies the format, then appends the unit. */
-        if (!trvm_format_rate(v, w->format_set ? w->format : NULL,
-                              w->unit_set ? w->unit : "",
-                              text, sizeof text))
-            return;   /* the text doesn't fit: the bar goes without */
+    const char *text = lk->text;
+    if (text[0]) {
         /* Fit the overlay to the bar's height (and width): the em-box must
          * fit the thin bar, otherwise the number balloons to the full box
          * height. A `size` / `scale` set in the theme still wins. */
@@ -870,19 +973,26 @@ static void paint_rect(const struct trvm_widget *w, uint8_t *buf)
  * 35), and the line is `line` px thick in `fg` (or the threshold color
  * of the latest value). Absent samples leave gaps.
  */
-static void paint_graph(struct trvm_render *r, const struct trvm_widget *w,
-                        int idx, struct trvm_snap *snap, uint8_t *buf)
+static void look_graph(struct trvm_render *r, const struct trvm_widget *w,
+                       int idx, const struct trvm_snap *snap, struct look *lk)
 {
     struct graph_hist *h = &r->hist[idx];
-    struct trvm_field_ref ref = trvm_field_lookup(snap, w->field);
     if (snap->seq != h->seq) {
+        struct trvm_field_ref ref = trvm_field_lookup(snap, w->field);
         h->seq = snap->seq;
         h->v[h->head] = ref.present ? (float)ref.num : NAN;
         h->head = (h->head + 1) % h->cap;
         if (h->n < h->cap)
             h->n++;
     }
+    lk->state = LOOK_SHOWN;
+    lk->seq = h->seq;
+}
 
+static void paint_graph(struct trvm_render *r, const struct trvm_widget *w,
+                        int idx, uint8_t *buf)
+{
+    const struct graph_hist *h = &r->hist[idx];
     int x, y, bw, bh;
     box_px(w, &x, &y, &bw, &bh);
     if (h->n == 0)
@@ -959,23 +1069,45 @@ static void paint_graph(struct trvm_render *r, const struct trvm_widget *w,
     }
 }
 
-static void paint_widget(struct trvm_render *r, int i, struct trvm_snap *snap,
+/* Work out how widget `i` looks for `snap`. (Adds the snapshot's sample
+ * to the history of a graph, once.) */
+static void widget_look(struct trvm_render *r, int i,
+                        const struct trvm_snap *snap, struct look *lk)
+{
+    const struct trvm_widget *w = &r->theme->widgets[i];
+    memset(lk, 0, sizeof *lk);
+    switch (w->wtype) {
+    case TRVM_W_TEXT:  look_text(w, snap, lk);        break;
+    case TRVM_W_BAR:   look_bar(w, snap, lk);         break;
+    case TRVM_W_RECT:  lk->state = LOOK_SHOWN;        break;
+    case TRVM_W_GRAPH: look_graph(r, w, i, snap, lk); break;
+    }
+}
+
+/* Paint widget `i` with that look. The pixels depend on the theme and the
+ * look (and a graph's history, which the look's seq stands for). */
+static void paint_widget(struct trvm_render *r, int i, const struct look *lk,
                          uint8_t *portrait)
 {
     const struct trvm_widget *w = &r->theme->widgets[i];
+    if (lk->state == LOOK_HIDDEN)
+        return;
     switch (w->wtype) {
-    case TRVM_W_TEXT:  paint_text(r, w, i, snap, portrait);  break;
-    case TRVM_W_BAR:   paint_bar(r, w, i, snap, portrait);   break;
-    case TRVM_W_RECT:  paint_rect(w, portrait);              break;
-    case TRVM_W_GRAPH: paint_graph(r, w, i, snap, portrait); break;
+    case TRVM_W_TEXT:  paint_text(r, w, i, lk, portrait); break;
+    case TRVM_W_BAR:   paint_bar(r, w, i, lk, portrait);  break;
+    case TRVM_W_RECT:  paint_rect(w, portrait);           break;
+    case TRVM_W_GRAPH: paint_graph(r, w, i, portrait);    break;
     }
 }
 
 void trvm_render_widgets(struct trvm_render *r, struct trvm_snap *snap,
                          uint8_t *portrait)
 {
-    for (int i = 0; i < r->theme->n_widgets; i++)
-        paint_widget(r, i, snap, portrait);
+    for (int i = 0; i < r->theme->n_widgets; i++) {
+        struct look lk;
+        widget_look(r, i, snap, &lk);
+        paint_widget(r, i, &lk, portrait);
+    }
 }
 
 /* Does the widget draw the same pixels in every frame? A rectangle does,
@@ -987,64 +1119,89 @@ static int widget_is_static(const struct trvm_widget *w)
            (w->wtype == TRVM_W_TEXT && !w->field[0] && !w->ampm_small);
 }
 
-/* The rectangle a widget can draw in: its box, plus for a bar with
- * overlay text some rows above and below, because the text of a thin bar
- * can reach past the bar. */
-static void widget_reach(const struct trvm_widget *w, int *x0, int *y0,
-                         int *x1, int *y1)
+/* The pixels a widget can draw on: its box, plus for a bar with overlay
+ * text some rows above and below, because the text of a thin bar can
+ * reach past the bar. (The text is `size` px tall, or 16 px for each step
+ * of `scale`, and is centered on the bar.) */
+static struct reach widget_reach(const struct trvm_widget *w)
 {
-    int x, y, bw, bh;
+    int x, y, bw, bh, over = 0;
     box_px(w, &x, &y, &bw, &bh);
-    const int over = (w->wtype == TRVM_W_BAR && w->overlay)
-                     ? (w->size > bh ? w->size : bh) : 0;
-    *x0 = x;
-    *x1 = x + bw;
-    *y0 = y - over;
-    *y1 = y + bh + over;
+    if (w->wtype == TRVM_W_BAR && w->overlay) {
+        over = bh > 16 ? bh : 16;
+        if (w->size > over)
+            over = w->size;
+        if (w->scale * 16 > over)
+            over = w->scale * 16;
+    }
+    struct reach a = { x, y - over, x + bw, y + bh + over };
+    if (a.y0 < 0)
+        a.y0 = 0;
+    if (a.y1 > TRVM_PORTRAIT_H)
+        a.y1 = TRVM_PORTRAIT_H;
+    return a;
+}
+
+static int reach_meet(const struct reach *a, const struct reach *b)
+{
+    return a->x0 < b->x1 && b->x0 < a->x1 && a->y0 < b->y1 && b->y0 < a->y1;
 }
 
 /*
- * Paint the widgets that never change into the background picture, once,
- * so a frame is the picture plus only the widgets that do change. A
- * translucent panel is the costly case: blending the panel over the
+ * Find the widgets that never change and can be painted once, into what
+ * lies under the others (the background picture, or the overlay's empty
+ * portraits). A frame is then that plus only the widgets that do change.
+ * A translucent panel is the costly case: blending the panel over the
  * picture was about half of the drawing time of a theme that has one.
  *
  * The frame must come out the same as painting every widget in theme
- * order, so a static widget is baked only if no widget before it that
- * stays unbaked can draw on the same pixels. Such a widget would have
+ * order, so a static widget qualifies only if no widget before it that
+ * doesn't qualify can draw on the same pixels. Such a widget would have
  * been painted under the static one, and would now land on top.
- *
- * Only a theme with a background picture does this. The picture is held
- * in memory anyway. A color or gradient theme would need a picture-sized
- * buffer of its own for the same trick.
  */
-static void bake_static_widgets(struct trvm_render *r)
+static void find_bakeable(struct trvm_render *r)
 {
-    r->bake_done = 1;
     const struct trvm_widget *ws = r->theme->widgets;
+    for (int i = 0; i < r->theme->n_widgets; i++) {
+        r->reach[i] = widget_reach(&ws[i]);
+        int clear = widget_is_static(&ws[i]);
+        for (int j = 0; j < i && clear; j++)
+            clear = r->bakeable[j] || !reach_meet(&r->reach[i], &r->reach[j]);
+        r->bakeable[i] = (uint8_t)clear;
+    }
+}
+
+/* Paint the bakeable widgets, in theme order, into one portrait or two. */
+static void bake_widgets(struct trvm_render *r, uint8_t *a, uint8_t *b)
+{
     struct trvm_snap none;
     memset(&none, 0, sizeof none);
     for (int i = 0; i < r->theme->n_widgets; i++) {
-        if (!widget_is_static(&ws[i]))
+        if (!r->bakeable[i])
             continue;
-        int ax0, ay0, ax1, ay1, clear = 1;
-        widget_reach(&ws[i], &ax0, &ay0, &ax1, &ay1);
-        for (int j = 0; j < i && clear; j++) {
-            if (r->baked[j])
-                continue;
-            int bx0, by0, bx1, by1;
-            widget_reach(&ws[j], &bx0, &by0, &bx1, &by1);
-            clear = ax1 <= bx0 || bx1 <= ax0 || ay1 <= by0 || by1 <= ay0;
-        }
-        if (!clear)
-            continue;
-        paint_widget(r, i, &none, r->bg_img);
-        r->baked[i] = 1;
+        struct look lk;
+        widget_look(r, i, &none, &lk);
+        paint_widget(r, i, &lk, a);
+        if (b)
+            paint_widget(r, i, &lk, b);
         /* A baked text's strip has done its work. */
         struct text_cache *tc = &r->text_caches[i];
         free(tc->strip);
         memset(tc, 0, sizeof *tc);
     }
+}
+
+/* Only a theme with a background picture bakes its widgets into a still
+ * frame's background. The picture is held in memory anyway. A color or
+ * gradient theme would need a picture-sized buffer of its own. */
+static int frame_is_baked(struct trvm_render *r)
+{
+    if (r->theme->bg.kind != TRVM_BG_IMAGE || !r->bg_img)
+        return 0;
+    if (!r->bg_baked)
+        bake_widgets(r, r->bg_img, NULL);
+    r->bg_baked = 1;
+    return 1;
 }
 
 int trvm_render_frame(struct trvm_render *r, struct trvm_snap *snap,
@@ -1053,29 +1210,114 @@ int trvm_render_frame(struct trvm_render *r, struct trvm_snap *snap,
     if (!r || !snap || !portrait)
         return -1;
 
-    /* 1. Background. (A video background is composited by the daemon via
-     * the overlay path; if the video failed, its theme gets the default
-     * color fill below.) */
-    const struct trvm_bg *bg = &r->theme->bg;
-    if (bg->kind == TRVM_BG_IMAGE && r->bg_img) {
-        /* Cover-scaled to exactly the portrait size; blit 1:1. The
-         * picture already holds the widgets that never change. */
-        if (!r->bake_done)
-            bake_static_widgets(r);
-        memcpy(portrait, r->bg_img,
-               (size_t)TRVM_PORTRAIT_W * TRVM_PORTRAIT_H * 3);
-        for (int i = 0; i < r->theme->n_widgets; i++)
-            if (!r->baked[i])
-                paint_widget(r, i, snap, portrait);
-        return 0;
-    } else if (bg->kind == TRVM_BG_GRADIENT) {
-        fill_gradient(portrait, bg->c1, bg->c2, bg->horizontal);
-    } else {
-        fill_color(portrait, bg->c1);
+    /* The background, then the widgets in theme line order (later paints
+     * over earlier). */
+    const int baked = frame_is_baked(r);
+    draw_background(&r->theme->bg, r->bg_img, portrait, 0, 0,
+                    TRVM_PORTRAIT_W, TRVM_PORTRAIT_H);
+    for (int i = 0; i < r->theme->n_widgets; i++) {
+        if (baked && r->bakeable[i])
+            continue;
+        struct look lk;
+        widget_look(r, i, snap, &lk);
+        paint_widget(r, i, &lk, portrait);
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Drawing only what changed                                           */
+/* ------------------------------------------------------------------ */
+
+/*
+ * From one sample to the next most widgets look the same: a label, a
+ * panel, a number that held still. So the renderer keeps its last drawing
+ * and, for a new snapshot, compares the look of every widget with the
+ * look it was drawn with.
+ *
+ * pick_changed marks in r->picked the widgets whose look changed, and
+ * every widget that shares pixels with a marked one, and so on. The
+ * caller clears the reach of each marked widget back to what lies under
+ * the widgets and paints the marked ones again in theme order. No other
+ * widget draws on those pixels, so the result is the same as a drawing
+ * made from nothing.
+ *
+ * r->dirty marks the MCUs (the 16x16 pixel squares a JPEG is made of, in
+ * raster order of the wire picture) that hold cleared pixels.
+ *
+ * `skip_baked` leaves out the widgets that are part of what lies under
+ * the others. `all` marks everything. Returns whether anything is marked.
+ */
+static int pick_changed(struct trvm_render *r, const struct trvm_snap *snap,
+                        int skip_baked, int all)
+{
+    const int n = r->theme->n_widgets;
+    int any = all;
+    for (int i = 0; i < n; i++) {
+        r->picked[i] = 0;
+        if (skip_baked && r->bakeable[i])
+            continue;
+        struct look lk;
+        widget_look(r, i, snap, &lk);
+        if (all || memcmp(&lk, &r->looks[i], sizeof lk) != 0) {
+            r->looks[i] = lk;
+            r->picked[i] = 1;
+            any = 1;
+        }
+    }
+    for (int again = any; again; ) {
+        again = 0;
+        for (int i = 0; i < n; i++) {
+            if (r->picked[i] || (skip_baked && r->bakeable[i]))
+                continue;
+            for (int j = 0; j < n && !r->picked[i]; j++)
+                if (r->picked[j] && reach_meet(&r->reach[i], &r->reach[j]))
+                    r->picked[i] = 1;
+            again |= r->picked[i];
+        }
     }
 
-    /* 2. Widgets, in theme line order (later paints over earlier). */
-    trvm_render_widgets(r, snap, portrait);
+    memset(r->dirty, all ? 1 : 0, sizeof r->dirty);
+    for (int i = 0; i < n && !all; i++) {
+        if (!r->picked[i])
+            continue;
+        /* Wire (row y, col x) is portrait (row 853 - x, col y). */
+        const struct reach *a = &r->reach[i];
+        for (int mr = a->x0 / 16; mr <= (a->x1 - 1) / 16; mr++)
+            for (int mc = (TRVM_PORTRAIT_H - a->y1) / 16;
+                 mc <= (TRVM_PORTRAIT_H - 1 - a->y0) / 16; mc++)
+                r->dirty[mr * TRVM_WIRE_MCU_COLS + mc] = 1;
+    }
+    return any;
+}
+
+int trvm_render_update_frame(struct trvm_render *r,
+                             const struct trvm_snap *snap,
+                             const uint8_t **portrait, const uint8_t **dirty)
+{
+    if (!r->frame) {
+        r->frame = malloc((size_t)TRVM_PORTRAIT_W * TRVM_PORTRAIT_H * 3);
+        if (!r->frame)
+            return TRVM_ERR_NO_MEM;
+        r->drawn = DRAWN_NOTHING;
+    }
+    const struct trvm_bg *bg = &r->theme->bg;
+    const int baked = frame_is_baked(r);
+    const int all = r->drawn != DRAWN_FRAME;
+    pick_changed(r, snap, baked, all);
+    if (all)
+        draw_background(bg, r->bg_img, r->frame, 0, 0,
+                        TRVM_PORTRAIT_W, TRVM_PORTRAIT_H);
+    for (int i = 0; i < r->theme->n_widgets && !all; i++)
+        if (r->picked[i])
+            draw_background(bg, r->bg_img, r->frame, r->reach[i].x0,
+                            r->reach[i].y0, r->reach[i].x1, r->reach[i].y1);
+    for (int i = 0; i < r->theme->n_widgets; i++)
+        if (r->picked[i])
+            paint_widget(r, i, &r->looks[i], r->frame);
+    r->drawn = DRAWN_FRAME;
+    *portrait = r->frame;
+    *dirty = r->dirty;
     return 0;
 }
 
@@ -1100,93 +1342,115 @@ int trvm_render_frame(struct trvm_render *r, struct trvm_snap *snap,
  * with each sample). jpeg.c turns the overlay into a splice plan for the
  * compressed frames; the per-pixel blend below is the fallback.
  *
- * A rebuild paints the widgets afresh but then carries over everything
- * that came out the same as last time. Most of the screen holds no
- * widget, and of the widgets most look the same from one sample to the
- * next (a label, a panel, a number that held still). So the rotation into
- * wire layout skips each portrait row that is empty now and was empty
- * before, and notes which MCUs (the 16x16 pixel squares a JPEG is made
- * of) got a different pixel. Only those MCUs are digested again for the
+ * A rebuild paints only the widgets that changed (see pick_changed) and
+ * rotates only the MCUs they can draw on into the wire layout. Of those,
+ * only the MCUs that got a different pixel are digested again for the
  * splice plan.
  */
 
-/* Is every byte of the n-byte row equal to v? */
-static int row_is(const uint8_t *row, size_t n, uint8_t v)
+static int alloc_overlay(struct trvm_render *r)
 {
-    return row[0] == v && memcmp(row, row + 1, n - 1) == 0;
+    const size_t n = (size_t)TRVM_WIRE_W * TRVM_WIRE_H * 3;
+    r->ov_black  = malloc(n);
+    r->ov_white  = malloc(n);
+    r->ov_black0 = malloc(n);
+    r->ov_white0 = malloc(n);
+    r->ov_base   = malloc(n);
+    r->ov_keep   = malloc(n);
+    if (!r->ov_black || !r->ov_white || !r->ov_black0 || !r->ov_white0 ||
+        !r->ov_base || !r->ov_keep) {
+        free_overlay(r);
+        return TRVM_ERR_NO_MEM;
+    }
+    memset(r->ov_black0, 0x00, n);
+    memset(r->ov_white0, 0xFF, n);
+    bake_widgets(r, r->ov_black0, r->ov_white0);
+    /* Start from the overlay of a theme without widgets, which the first
+     * rebuild then changes like any later one. */
+    memset(r->ov_base, 0x00, n);
+    memset(r->ov_keep, 0xFF, n);
+    r->ov_plan_ok = 1;   /* no plan yet, and nothing to plan */
+    r->drawn = DRAWN_NOTHING;
+    return 0;
+}
+
+/* Rotate one MCU of the two portraits into ov_base / ov_keep. Returns 1
+ * if any pixel came out different. Wire (row y, col x) is portrait
+ * (row 853 - x, col y), so a portrait row of the MCU is a wire column. */
+static int overlay_mcu(struct trvm_render *r, int mr, int mc)
+{
+    const size_t pstride = (size_t)TRVM_PORTRAIT_W * 3;
+    const size_t wstride = (size_t)TRVM_WIRE_W * 3;
+    const int x0 = mc * 16;
+    const int cols = TRVM_WIRE_W - x0 < 16 ? TRVM_WIRE_W - x0 : 16;
+    uint8_t nb[16][48], nk[16][48];
+    for (int x = 0; x < cols; x++) {
+        const size_t o = (size_t)(TRVM_PORTRAIT_H - 1 - (x0 + x)) * pstride +
+                         (size_t)mr * 48;
+        const uint8_t *b = r->ov_black + o, *w = r->ov_white + o;
+        for (int y = 0; y < 16; y++)
+            for (int c = 0; c < 3; c++) {
+                const uint8_t vb = b[y * 3 + c], vw = w[y * 3 + c];
+                nb[y][x * 3 + c] = vb;
+                nk[y][x * 3 + c] = (uint8_t)(vw > vb ? vw - vb : 0);
+            }
+    }
+    int differs = 0;
+    const size_t n = (size_t)cols * 3;
+    for (int y = 0; y < 16; y++) {
+        const size_t o = (size_t)(mr * 16 + y) * wstride + (size_t)x0 * 3;
+        if (memcmp(r->ov_base + o, nb[y], n) == 0 &&
+            memcmp(r->ov_keep + o, nk[y], n) == 0)
+            continue;
+        memcpy(r->ov_base + o, nb[y], n);
+        memcpy(r->ov_keep + o, nk[y], n);
+        differs = 1;
+    }
+    return differs;
 }
 
 int trvm_render_update_overlay(struct trvm_render *r,
                                const struct trvm_snap *snap)
 {
-    if (r->ov_valid && memcmp(&r->ov_snap, snap, sizeof *snap) == 0)
+    if (r->ov_valid && r->drawn == DRAWN_OVERLAY &&
+        memcmp(&r->ov_snap, snap, sizeof *snap) == 0)
         return 0;                      /* nothing changed */
+    if (!r->ov_black && alloc_overlay(r) != 0)
+        return TRVM_ERR_NO_MEM;
 
-    const size_t plen = (size_t)TRVM_PORTRAIT_W * TRVM_PORTRAIT_H * 3;
-    const size_t wlen = (size_t)TRVM_WIRE_W * TRVM_WIRE_H * 3;
-    if (!r->ov_black) {
-        r->ov_black = malloc(plen);
-        r->ov_white = malloc(plen);
-        r->ov_base  = malloc(wlen);
-        r->ov_keep  = malloc(wlen);
-        if (!r->ov_black || !r->ov_white || !r->ov_base || !r->ov_keep) {
-            free(r->ov_black); free(r->ov_white);
-            free(r->ov_base);  free(r->ov_keep);
-            r->ov_black = r->ov_white = r->ov_base = r->ov_keep = NULL;
-            return TRVM_ERR_NO_MEM;
-        }
-        /* Start from the overlay of a theme without widgets, which the
-         * first rebuild then changes like any later one. */
-        memset(r->ov_base, 0x00, wlen);
-        memset(r->ov_keep, 0xFF, wlen);
-        memset(r->ov_row_used, 0, sizeof r->ov_row_used);
-        r->ov_plan_ok = 1;   /* no plan yet, and nothing to plan */
-    }
-
-    /* The paint code takes a mutable snap, but never modifies the snap. */
-    struct trvm_snap s = *snap;
-    memset(r->ov_black, 0x00, plen);
-    memset(r->ov_white, 0xFF, plen);
-    trvm_render_widgets(r, &s, r->ov_black);
-    trvm_render_widgets(r, &s, r->ov_white);
-
-    /* Rotate into wire layout, where wire (row y, col x) is portrait
-     * (row 853 - x, col y). One portrait row at a time, which is one wire
-     * column: a row with no widget pixel, now or last time, is already
-     * base 0 / keep 255 in the wire images and is skipped whole. */
     r->ov_valid = 0;
-    static uint8_t changed[TRVM_WIRE_MCU_ROWS * TRVM_WIRE_MCU_COLS];
-    memset(changed, 0, sizeof changed);
+    const int all = r->drawn != DRAWN_OVERLAY;
     int any_changed = 0;
-    const size_t pstride = (size_t)TRVM_PORTRAIT_W * 3;
-    const size_t wstride = (size_t)TRVM_WIRE_W * 3;
-    for (int x = 0; x < TRVM_WIRE_W; x++) {
-        const int py = TRVM_PORTRAIT_H - 1 - x;
-        const uint8_t *b = r->ov_black + (size_t)py * pstride;
-        const uint8_t *w = r->ov_white + (size_t)py * pstride;
-        const int used = !(row_is(b, pstride, 0x00) &&
-                           row_is(w, pstride, 0xFF));
-        if (!used && !r->ov_row_used[py])
-            continue;
-        r->ov_row_used[py] = (uint8_t)used;
-        uint8_t *base = r->ov_base + (size_t)x * 3;
-        uint8_t *keep = r->ov_keep + (size_t)x * 3;
-        uint8_t *mcu_changed = changed + x / 16;
-        for (int y = 0; y < TRVM_WIRE_H; y++, b += 3, w += 3,
-                                         base += wstride, keep += wstride) {
-            unsigned diff = 0;
-            for (int c = 0; c < 3; c++) {
-                const uint8_t nb = b[c];
-                const uint8_t nk = (uint8_t)(w[c] > nb ? w[c] - nb : 0);
-                diff |= (unsigned)(base[c] ^ nb) | (unsigned)(keep[c] ^ nk);
-                base[c] = nb;
-                keep[c] = nk;
-            }
-            if (diff) {
-                mcu_changed[(y / 16) * TRVM_WIRE_MCU_COLS] = 1;
-                any_changed = 1;
+    if (pick_changed(r, snap, 1, all)) {
+        const size_t stride = (size_t)TRVM_PORTRAIT_W * 3;
+        if (all) {
+            memcpy(r->ov_black, r->ov_black0, stride * TRVM_PORTRAIT_H);
+            memcpy(r->ov_white, r->ov_white0, stride * TRVM_PORTRAIT_H);
+        }
+        for (int i = 0; i < r->theme->n_widgets && !all; i++) {
+            if (!r->picked[i])
+                continue;
+            const struct reach *a = &r->reach[i];
+            const size_t n = (size_t)(a->x1 - a->x0) * 3;
+            for (int y = a->y0; y < a->y1; y++) {
+                const size_t o = (size_t)y * stride + (size_t)a->x0 * 3;
+                memcpy(r->ov_black + o, r->ov_black0 + o, n);
+                memcpy(r->ov_white + o, r->ov_white0 + o, n);
             }
         }
+        for (int i = 0; i < r->theme->n_widgets; i++)
+            if (r->picked[i]) {
+                paint_widget(r, i, &r->looks[i], r->ov_black);
+                paint_widget(r, i, &r->looks[i], r->ov_white);
+            }
+        /* From here r->dirty says which MCUs really changed. */
+        for (int mr = 0; mr < TRVM_WIRE_MCU_ROWS; mr++)
+            for (int mc = 0; mc < TRVM_WIRE_MCU_COLS; mc++) {
+                uint8_t *d = &r->dirty[mr * TRVM_WIRE_MCU_COLS + mc];
+                *d = (uint8_t)(*d && overlay_mcu(r, mr, mc));
+                any_changed |= *d;
+            }
+        r->drawn = DRAWN_OVERLAY;
     }
 
     /* Digest the changed MCUs for the coefficient splice (all of them if
@@ -1195,7 +1459,7 @@ int trvm_render_update_overlay(struct trvm_render *r,
     if (any_changed || !r->ov_plan_ok || !r->ov_plan)
         r->ov_plan_ok = trvm_splice_plan_update(
                             r->ov_base, r->ov_keep,
-                            r->ov_plan_ok ? changed : NULL,
+                            r->ov_plan_ok ? r->dirty : NULL,
                             &r->ov_plan) == 0;
 
     r->ov_snap = *snap;
@@ -1203,18 +1467,27 @@ int trvm_render_update_overlay(struct trvm_render *r,
     return 0;
 }
 
+/* Can a widget draw on portrait row y? */
+static int row_in_reach(const struct trvm_render *r, int y)
+{
+    for (int i = 0; i < r->theme->n_widgets; i++)
+        if (y >= r->reach[i].y0 && y < r->reach[i].y1)
+            return 1;
+    return 0;
+}
+
 void trvm_render_apply_overlay(const struct trvm_render *r, uint8_t *wire)
 {
     if (!r->ov_valid)
         return;
-    /* Blend each band of wire columns that holds widget pixels, on every
+    /* Blend each band of wire columns that can hold widget pixels, on every
      * row. A pixel inside a band that no widget covers has base 0 and
      * keep 255, and the blend leaves that pixel as the pixel was. */
     for (int x0 = 0; x0 < TRVM_WIRE_W; x0++) {
-        if (!r->ov_row_used[TRVM_PORTRAIT_H - 1 - x0])
+        if (!row_in_reach(r, TRVM_PORTRAIT_H - 1 - x0))
             continue;
         int x1 = x0 + 1;
-        while (x1 < TRVM_WIRE_W && r->ov_row_used[TRVM_PORTRAIT_H - 1 - x1])
+        while (x1 < TRVM_WIRE_W && row_in_reach(r, TRVM_PORTRAIT_H - 1 - x1))
             x1++;
         for (int y = 0; y < TRVM_WIRE_H; y++) {
             const size_t o = ((size_t)y * TRVM_WIRE_W + x0) * 3;
@@ -1259,7 +1532,8 @@ void trvm_render_loading(struct trvm_render *r, double fraction,
     static const struct trvm_color kFill  = { 0x4C, 0xD7, 0x87 };
 
     /* The theme's own background color (a video theme's fallback color). */
-    fill_color(portrait, r->theme->bg.c1);
+    fill_rect(portrait, 0, 0, TRVM_PORTRAIT_W, TRVM_PORTRAIT_H,
+              r->theme->bg.c1);
 
     const int mid = TRVM_PORTRAIT_H / 2;
     draw_centered(r->font, portrait, mid - 70, 32, kText, "Loading video");

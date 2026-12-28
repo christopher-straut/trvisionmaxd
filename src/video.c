@@ -468,6 +468,19 @@ long long trvm_video_frame_ns(const struct trvm_video *v, size_t i)
     return (ctx && i < ctx->n_frames) ? ctx->cache[i].dur_ns : 0;
 }
 
+size_t trvm_video_shown_index(const struct trvm_video *v)
+{
+    const struct trvm_video_ctx *ctx = v ? v->ctx : NULL;
+    return ctx ? ctx->shown : 0;
+}
+
+size_t trvm_video_spare_bytes(const struct trvm_video *v)
+{
+    const struct trvm_video_ctx *ctx = v ? v->ctx : NULL;
+    return ctx && ctx->cache_bytes < ctx->cache_limit
+        ? ctx->cache_limit - ctx->cache_bytes : 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* Steady-state presentation                                           */
 /* ------------------------------------------------------------------ */

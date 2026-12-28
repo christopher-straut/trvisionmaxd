@@ -534,21 +534,34 @@ static void loading_progress(void *user, double fraction)
     }
 }
 
+/* The most memory the splicer may use for finished frames of a looping
+ * video. The packaged themes need 5 to 12 MB. A longer clip keeps the
+ * frames that fit and splices the rest in full every time. */
+#define SPLICER_MAX_BYTES ((size_t)32 * 1024 * 1024)
+
 /* Widgets over video, fast path: splice the widget overlay into the cached
- * frame's DCT coefficients (jpeg.h). Returns 1 with *out / *out_len set,
- * or 0 if the caller should use the pixel path instead (no plan, a frame
- * layout the splice doesn't handle, or a result over the payload cap),
- * logged once, since the message would repeat for every frame. */
-static int splice_frame(const struct trvm_render *r, const uint8_t *jpeg,
-                        size_t len, uint8_t **out, size_t *out_len)
+ * frame's DCT coefficients (jpeg.h). Returns 1 with *out / *out_len set
+ * (and *owned to what the caller must free, or NULL), or 0 if the caller
+ * should use the pixel path instead (no plan, a frame layout the splice
+ * doesn't handle, or a result over the payload cap), logged once, since
+ * the message would repeat for every frame. */
+static int splice_frame(const struct trvm_render *r, struct trvm_splicer *sp,
+                        size_t index, const uint8_t *jpeg, size_t len,
+                        const uint8_t **out, size_t *out_len, uint8_t **owned)
 {
     static int warned;
     const struct trvm_splice_plan *plan = trvm_render_splice_plan(r);
-    if (plan && trvm_jpeg_splice(jpeg, len, plan, out, out_len) == 0) {
+    *owned = NULL;
+    if (sp && plan &&
+        trvm_splicer_frame(sp, index, jpeg, len, plan, out, out_len) == 0 &&
+        *out_len <= (size_t)TRVM_JPEG_PAYLOAD_CAP)
+        return 1;
+    if (plan && trvm_jpeg_splice(jpeg, len, plan, owned, out_len) == 0) {
+        *out = *owned;
         if (*out_len <= (size_t)TRVM_JPEG_PAYLOAD_CAP)
             return 1;
-        free(*out);
-        *out = NULL;
+        free(*owned);
+        *owned = NULL;
     }
     if (!warned) {
         fprintf(stderr, "note: widget splice unavailable for this video; "
@@ -575,8 +588,7 @@ static void run_theme(struct trvm_theme *th, struct trvm_render *r,
     struct trvm_snap snap;
     trvm_sampler_poll(s, &snap);
 
-    /* `portrait` is the composed frame for static themes (the encoder rotates
-     * the frame into the wire layout). `wire` is the decoded video frame the
+    /* `portrait` is the loading screen of a video. `wire` is the decoded video frame the
      * widget overlay is blended onto, already in wire layout. */
     static uint8_t portrait[TRVM_PORTRAIT_W * TRVM_PORTRAIT_H * 3];
     static uint8_t wire[TRVM_WIRE_W * TRVM_WIRE_H * 3];
@@ -628,6 +640,16 @@ static void run_theme(struct trvm_theme *th, struct trvm_render *r,
      * still frame. */
     struct trvm_still *still = NULL;
 
+    /* Puts the widgets on the video's frames. (Without it, on OOM, each
+     * frame is spliced on its own.) */
+    struct trvm_splicer *splicer = NULL;
+    if (vv && th->n_widgets > 0) {
+        const size_t spare = trvm_video_spare_bytes(vv);
+        trvm_splicer_open(&splicer, trvm_video_frame_count(vv),
+                          spare < SPLICER_MAX_BYTES ? spare
+                                                    : SPLICER_MAX_BYTES);
+    }
+
     while (!run_stopped(ctl)) {
         /* (Re)connect if we don't have a live connection yet. */
         if (*lcdp == NULL && !lcd_try_connect(lcdp)) {
@@ -675,21 +697,25 @@ static void run_theme(struct trvm_theme *th, struct trvm_render *r,
             if (verr == NULL && cached == NULL)
                 continue;                   /* stopping */
 
+            /* The frame to send, and what must be freed after that. */
+            const uint8_t *send = cached;
+            size_t send_len = cached_len;
             uint8_t *composed = NULL;
-            size_t composed_len = 0;
             if (verr == NULL && th->n_widgets > 0) {
                 if (trvm_render_update_overlay(r, &snap) != 0)
                     verr = "out of memory building the widget overlay";
-                else if (!splice_frame(r, cached, cached_len, &composed,
-                                       &composed_len)) {
+                else if (!splice_frame(r, splicer, trvm_video_shown_index(vv),
+                                       cached, cached_len, &send, &send_len,
+                                       &composed)) {
                     /* Pixel path: decode, blend, re-encode. */
                     if (trvm_jpeg_decode_wire(cached, cached_len, wire) != 0)
                         verr = "cached video frame failed to decode";
                     else {
                         trvm_render_apply_overlay(r, wire);
                         if (trvm_jpeg_encode_wire_capped(wire, &composed,
-                                                         &composed_len) != 0)
+                                                         &send_len) != 0)
                             verr = "composited video frame failed to encode";
+                        send = composed;
                     }
                 }
             }
@@ -697,14 +723,14 @@ static void run_theme(struct trvm_theme *th, struct trvm_render *r,
                 fprintf(stderr, "%s: closing the video and falling back to the "
                         "background color\n", verr);
                 free(composed);
+                trvm_splicer_close(splicer);
+                splicer = NULL;
                 trvm_video_close(vv);
                 vv = NULL;
                 continue;
             }
 
-            int jrc = composed
-                ? usb_lcd_send_jpeg(*lcdp, composed, composed_len)
-                : usb_lcd_send_jpeg(*lcdp, cached, cached_len);
+            int jrc = usb_lcd_send_jpeg(*lcdp, send, send_len);
             free(composed);
             if (jrc != 0) {
                 fprintf(stderr, "send failed (rc=%d): %s, reconnecting...\n",
@@ -715,7 +741,8 @@ static void run_theme(struct trvm_theme *th, struct trvm_render *r,
             continue; /* the engine already slept for this slot */
         }
 
-        int rr = trvm_render_frame(r, &snap, portrait);
+        const uint8_t *picture = NULL, *dirty = NULL;
+        int rr = trvm_render_update_frame(r, &snap, &picture, &dirty);
         if (rr != 0) {
             fprintf(stderr, "render failed (rc=%d): %s\n",
                     rr, err_code_msg(rr));
@@ -726,7 +753,7 @@ static void run_theme(struct trvm_theme *th, struct trvm_render *r,
         size_t jpeg_len = 0;
         int rc2 = TRVM_ERR_JPEG;
         if ((still || trvm_still_open(&still) == 0) &&
-            trvm_still_encode(still, portrait, &jpeg, &jpeg_len) == 0)
+            trvm_still_encode(still, picture, dirty, &jpeg, &jpeg_len) == 0)
             rc2 = usb_lcd_send_jpeg(*lcdp, jpeg, jpeg_len);
         if (rc2 != 0) {
             fprintf(stderr, "send failed (rc=%d): %s, reconnecting...\n",
@@ -744,6 +771,7 @@ static void run_theme(struct trvm_theme *th, struct trvm_render *r,
             sleep_to_next_tick();
     }
 
+    trvm_splicer_close(splicer);
     if (vv)
         trvm_video_close(vv);
     trvm_still_close(still);

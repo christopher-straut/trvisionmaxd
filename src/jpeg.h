@@ -106,10 +106,39 @@ int  trvm_jpeg_splice(const uint8_t *jpeg, size_t jpeg_len,
                       uint8_t **out, size_t *out_len);
 
 /*
+ * trvm_jpeg_splice for a clip that loops. The splicer keeps the frames it
+ * has spliced, in up to `max_bytes` of memory, and when a frame comes
+ * around again makes only the parts whose widgets changed since. Frames
+ * that don't fit in the memory are spliced in full every time.
+ *
+ * trvm_splicer_frame splices `plan` into frame `index` (below n_frames)
+ * of the clip. The bytes at `jpeg` must stay as they are for as long as
+ * the splicer is open. The result has the same pixels as the result of
+ * trvm_jpeg_splice. Returns 0 with *out / *out_len, valid until the next
+ * call or trvm_splicer_close, or -1 if the frame doesn't have the layout
+ * and restart markers of trvm_jpeg_encode_video_frame (use
+ * trvm_jpeg_splice instead).
+ */
+struct trvm_splicer;
+int  trvm_splicer_open(struct trvm_splicer **out, size_t n_frames,
+                       size_t max_bytes);
+void trvm_splicer_close(struct trvm_splicer *s);
+int  trvm_splicer_frame(struct trvm_splicer *s, size_t index,
+                        const uint8_t *jpeg, size_t jpeg_len,
+                        const struct trvm_splice_plan *plan,
+                        const uint8_t **out, size_t *out_len);
+/* The memory the kept frames take now. For the tests. */
+size_t trvm_splicer_kept_bytes(const struct trvm_splicer *s);
+
+/*
  * Encoder for a still theme's pictures, which change a little at a time.
  * It keeps the last JPEG and re-encodes only the parts of the picture
  * that differ from the picture before (jpeg.c explains how). A picture
  * with no change costs one pass over its pixels and no encoding.
+ *
+ * `dirty` narrows that pass: one byte per MCU, as trvm_render_update_frame
+ * gives them, 0 where the caller knows that no pixel changed since the
+ * call before. NULL means that any pixel may have changed.
  *
  * trvm_still_encode takes an upright 480x854 RGB portrait, like
  * trvm_jpeg_encode_portrait_capped, and returns 0 with *jpeg / *jpeg_len
@@ -122,6 +151,7 @@ struct trvm_still;
 int  trvm_still_open(struct trvm_still **out);
 void trvm_still_close(struct trvm_still *s);
 int  trvm_still_encode(struct trvm_still *s, const uint8_t *portrait,
+                       const uint8_t *dirty,
                        const uint8_t **jpeg, size_t *jpeg_len);
 
 /*
