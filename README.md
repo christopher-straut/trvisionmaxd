@@ -17,26 +17,26 @@ identify the hardware it works with.**
 
 ![The nine themes that come with trvisionmaxd](docs/images/themes.jpg)
 
+- **The program is a Linux background service (a daemon) with no GUI.**
+  You pick a theme in the terminal, and the service does the rest. The
+  service starts when the computer boots, waits for the cooler if the
+  cooler isn't connected yet, and switches to the default theme if your
+  chosen theme has a mistake. The service has its own restricted user
+  account.
 - **Nine simple demo themes come with this program.** Three have still
   backgrounds and six have animated backgrounds. A script in this
   project, [tools/themegen/gen.py](tools/themegen/gen.py), generated
   every picture and video.
 - **You can make your own themes.** A theme is a folder with a short text
   file in it.
-- **The program is light on your computer in most operating modes.**
-  The program runs as its own restricted user account. How much CPU the
-  program uses depends on the theme, and [How it works](#how-it-works)
-  explains why:
+- **CPU use depends on the theme.**
   - A theme with a still background uses under half a percent of one
     CPU core.
   - A theme with an animated background and no widgets also uses under
     half a percent of one CPU core.
-  - A theme with an animated background and overlaid widgets uses 2 to
-    5 percent of one CPU core, though this burden can be reduced by
-    lowering the theme's frame rate with its `fps` setting.
-- **No babysitting needed.** The program starts when the computer
-  boots, waits for the cooler if the cooler isn't connected yet, and
-  switches to the default theme if your chosen theme has a mistake.
+  - A theme with an animated background and overlaid widgets uses up
+    to 3 percent of one CPU core at first, and under 2 percent once the
+    video repeats.
 
 **trvisionmaxd only works with the Peerless Assassin 120 Vision Max.** The
 program checks which screen is connected and won't drive any other model.
@@ -211,6 +211,15 @@ The support for AMD GPUs, for Intel CPU temperatures, and for computers
 with more than one GPU is untested on real hardware. The program is also
 untested on any processor architecture other than amd64.
 
+The program needs a processor with AVX2. Intel Core processors have had
+AVX2 since 2013, and every AMD Ryzen has AVX2. Many Pentium and Celeron
+processors, even some from 2020, don't have AVX2.
+
+If your processor doesn't have AVX2, the `.deb` package won't work on your
+computer. You can [build the program from source](#building-from-source)
+instead. Type `make ARCH_FLAGS=` where the instructions say `make`, and
+`make ARCH_FLAGS= test` where the instructions say `make test`.
+
 ## Building from source
 
 First, install the build dependencies. These are the package names on
@@ -265,26 +274,13 @@ themes' pictures and videos. The script needs `python3-numpy`,
 
 ## How it works
 
-The program talks to the cooler's screen over USB. The screen goes back
-to its own logo if the screen doesn't receive a new picture for about two
-seconds, so the program sends a fresh picture at least twice a second.
+The cooler's screen shows JPEG pictures, so the program sends the screen
+a steady stream of JPEGs. The program saves finished pictures in memory
+and redraws only what changed, which keeps CPU use low.
 
-How much work the program does depends on the theme. These numbers were
-measured on an AMD Ryzen 9 5900XT:
-
-- **Still background.** Twice a second, the program draws the picture
-  and re-encodes only the parts that changed. A still theme uses under
-  half a percent of one CPU core.
-- **Animated background without widgets.** At startup, the program
-  decodes the video once and stores every frame as a JPEG that is ready
-  to send. After that, the program only sends the stored frames, which
-  uses under half a percent of one CPU core.
-- **Animated background with widgets.** The program writes the widgets
-  into each stored frame before sending the frame. The program changes
-  only the parts of the frame under the widgets. An animated theme with widgets uses 2 to 5 percent of
-  one CPU core, depending on how much of the screen the widgets cover.
-  The program does this for every frame, so a lower frame rate uses less
-  CPU. A theme's `fps` setting controls the frame rate.
+Longer videos use more memory, because the program has more pictures to
+save. Longer videos with widgets also use more CPU. Lowering the theme's
+`fps` setting reduces memory use and CPU use.
 
 ## License
 
